@@ -16,10 +16,15 @@
 ## not a scenario branching on a desktop's name.
 ##
 ## MOCKS: none. Real compositors (sway; GNOME Shell with Mutter), a real
-## dbus-daemon and a real xdg-desktop-portal.
+## dbus-daemon and a real xdg-desktop-portal. The failed-start cases name
+## `false` as the shell, or a portal frontend that does not exist: a fault
+## injected through the variable the target reads, so the real start path
+## runs up to that point.
 ##
 ## The headless sway target is also checked to run its compositor on its own
-## session bus, started directly rather than through a bus launcher.
+## session bus, started directly rather than through a bus launcher. Beyond
+## the shared suite: a start that fails leaves no process and no runtime
+## directory behind.
 ##
 ## NEGATIVE CONTROLS: a stopped target makes `windows` and pointer operations
 ## fail BY NAME (`EnvError` naming the target and operation); an unknown
@@ -27,7 +32,7 @@
 
 import std/[os, osproc, strtabs, strutils, tables, unittest]
 import gui_assert/desktop_env
-import gui_assert/desktop_env/[gnome, helpers, sway]
+import gui_assert/desktop_env/[gnome, helpers, runtime_dir, sway]
 
 const probeApp = "gui-assert-wm-probe"
 
@@ -209,3 +214,78 @@ if "sway" in getEnv("GUIENV_TARGETS", "sway,gnome").split(','):
       let after = statFields(pid)
       check after.len == 0 or after[0] == "Z" or
             after[1] != $getCurrentProcessId()
+
+# ---------------------------------------------------------------------------
+# What a session leaves behind, and what it reads from the host
+# ---------------------------------------------------------------------------
+
+proc processesUsing(dir: string): seq[string] =
+  ## This user's live processes (but this one) with an argument naming a
+  ## path INSIDE `dir` (the session's bus socket, sway's config) or whose
+  ## `XDG_RUNTIME_DIR` is `dir`, as "pid: command line". A path inside, not
+  ## the directory itself: an unrelated process that merely lists /tmp
+  ## (measured: another session's `du -sx /tmp/*`) names `dir` and is no
+  ## leftover of the session.
+  for kind, path in walkDir("/proc"):
+    let name = path.extractFilename
+    if name.len == 0 or not name.allCharsInSet(Digits): continue
+    if parseInt(name) == getCurrentProcessId(): continue
+    let fields = statFields(parseInt(name))
+    if fields.len == 0 or fields[0] == "Z": continue
+    let args = readProcFile(path / "cmdline").split('\0')
+    var inside = false
+    for a in args:
+      if (dir & "/") in a: inside = true
+    if inside or environHas(readProcFile(path / "environ"),
+                            "XDG_RUNTIME_DIR=" & dir):
+      result.add name & ": " & args.join(" ")
+
+var failedStarts = 0
+proc failedStartDir(): string =
+  ## A runtime directory, not yet created, for a start meant to fail.
+  inc failedStarts
+  "/tmp/guienv-failed-start-" & $getCurrentProcessId() & "-" & $failedStarts
+
+template withEnv(name, value: string; body: untyped) =
+  let previous = getEnv(name)
+  putEnv(name, value)
+  try: body
+  finally: putEnv(name, previous)
+
+template checkFailedStartLeavesNothing(t: TargetEnvironment; dir: string) =
+  ## `t.start()` raises by name, and nothing it launched survives it: no
+  ## process names its runtime directory `dir`, and the directory is gone.
+  let target = t
+  expect EnvError:
+    target.start()
+  check not target.started
+  checkpoint processesUsing(dir).join("\n")
+  check processesUsing(dir).len == 0
+  check not dirExists(dir)
+
+let targetNames = getEnv("GUIENV_TARGETS", "sway,gnome").split(',')
+
+suite "a target whose start fails leaves nothing behind":
+
+  if "gnome" in targetNames:
+    test "GNOME: the shell exits at once":
+      # An existing file that is no GNOME Shell: the session bus is already
+      # running when the shell is found not to start.
+      let dir = failedStartDir()
+      withEnv("GUI_ASSERT_GNOME_SHELL", findExe("false")):
+        newGnomeTarget(640, 480, runtimeDir = dir).checkFailedStartLeavesNothing(dir)
+
+    test "GNOME: the portals cannot be started":
+      # The shell is up (and its bus, and what it activated) when the portal
+      # frontend is found missing.
+      let dir = failedStartDir()
+      withEnv("GUI_ASSERT_XDG_DESKTOP_PORTAL", "/nonexistent/xdg-desktop-portal"):
+        newGnomeTarget(640, 480, runtimeDir = dir).checkFailedStartLeavesNothing(dir)
+
+  if "sway" in targetNames:
+    test "sway: the portals cannot be started":
+      # sway is up, on its session bus, when the portal frontend is found
+      # missing.
+      let dir = failedStartDir()
+      withEnv("GUI_ASSERT_XDG_DESKTOP_PORTAL", "/nonexistent/xdg-desktop-portal"):
+        newSwayTarget(640, 480, runtimeDir = dir).checkFailedStartLeavesNothing(dir)

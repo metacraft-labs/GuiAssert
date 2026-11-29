@@ -164,6 +164,23 @@ proc startKeyboard(t: SwayTarget) =
   if not ok or line != "ok":
     raise t.envError("start", "the keyboard helper did not start: " & line)
 
+proc stopPointer(t: SwayTarget) =
+  ## End the pointer helper: `quit`, then SIGKILL if it has not exited 2 s
+  ## later (one that never became ready may not read its input).
+  if t.pointer == nil: return
+  try:
+    t.pointer.inputStream.writeLine("quit")
+    t.pointer.inputStream.flush()
+    discard t.pointer.waitForExit(2000)
+  except IOError, OSError: discard
+  try:
+    if t.pointer.running:
+      t.pointer.kill()
+      discard t.pointer.waitForExit(1000)
+    t.pointer.close()
+  except CatchableError: discard
+  t.pointer = nil
+
 proc stopKeyboard(t: SwayTarget) =
   ## End the held keyboard (SIGTERM, then SIGKILL after 2 s). Never raises.
   if t.keyboard == nil: return
@@ -192,6 +209,9 @@ proc startAttached(t: SwayTarget) =
   t.startPointer()
   t.started = true
 
+proc startHeadless(t: SwayTarget)
+proc teardownHeadless(t: SwayTarget)
+
 method start*(t: SwayTarget) =
   if t.started: return
   if t.attached:
@@ -206,6 +226,20 @@ method start*(t: SwayTarget) =
     createDir(t.runtimeDir)
   else:
     t.runtimeDir = createTempDir("guienv-", "", "/tmp")
+  # A caller whose `start` raised has no started target and need not call
+  # `stop`, so a failed start leaves nothing behind: whatever it launched
+  # (the session bus, sway, the portals, the input helpers) is ended and the
+  # runtime directory removed, exactly as `stop` does, before the error
+  # propagates.
+  try:
+    t.startHeadless()
+  except CatchableError:
+    t.teardownHeadless()
+    raise
+
+proc startHeadless(t: SwayTarget) =
+  ## The headless session, in `t.runtimeDir`. On a raise, whatever was
+  ## started so far is still recorded in `t`, for `teardownHeadless`.
   setFilePermissions(t.runtimeDir, {fpUserRead, fpUserWrite, fpUserExec})
   writeFile(t.runtimeDir / "sway.conf", t.swayConfig)
   t.sessionEnv["XDG_RUNTIME_DIR"] = t.runtimeDir
@@ -236,8 +270,6 @@ method start*(t: SwayTarget) =
       quoteShell(t.runtimeDir / "sway.conf") & " >" &
       quoteShell(t.runtimeDir / "sway.log") & " 2>&1"], env = env)
   except OSError as e:
-    # As below: a failed `start` must not leave the bus behind.
-    t.bus.stop()
     raise t.envError("start", "cannot run sway: " & e.msg)
   let deadline = epochTime() + 10
   var socket = ""
@@ -252,9 +284,6 @@ method start*(t: SwayTarget) =
     if not t.sway.running or epochTime() > deadline:
       var listing: seq[string]
       for f in walkDir(t.runtimeDir): listing.add f.path.extractFilename
-      # A caller whose `start` raised may never call `stop`; the bus
-      # started above must not outlive the failed start.
-      t.bus.stop()
       raise t.envError("start", "sway did not start (running: " &
                        $t.sway.running & ", runtime dir: " & listing.join(" ") &
                        "):\n" & readFile(t.runtimeDir / "sway.log"))
@@ -269,7 +298,6 @@ method start*(t: SwayTarget) =
   try:
     t.bus.startPortals(t.sessionEnv)
   except OSError as e:
-    t.bus.stop()
     raise t.envError("start", "the portals: " & e.msg)
   for k, v in t.bus.env: t.sessionEnv[k] = v
   t.startPointer()
@@ -317,19 +345,21 @@ proc childPids(parent: int): seq[int] =
 method stop*(t: SwayTarget) =
   t.stopSpawned()
   t.restoreSettings()
-  if t.pointer != nil:
-    try:
-      t.pointer.inputStream.writeLine("quit")
-      t.pointer.inputStream.flush()
-      discard t.pointer.waitForExit(2000)
-    except IOError, OSError: discard
-    t.pointer.close()
-    t.pointer = nil
+  t.stopPointer()
   t.stopKeyboard()
   if t.attached:
     t.started = false
     return
-  t.bus.stop()
+  t.teardownHeadless()
+
+proc teardownHeadless(t: SwayTarget) =
+  ## End the headless session's input helpers, bus, portals and compositor,
+  ## and remove its runtime directory. Safe on a partly started session (a
+  ## failed `start`).
+  t.stopPointer()
+  t.stopKeyboard()
+  try: t.bus.stop()
+  except CatchableError: discard
   if t.sway != nil:
     # The compositor itself first. `start` gives it the session bus, so
     # nixpkgs' `sway` wrapper execs it and the started process is sway. The

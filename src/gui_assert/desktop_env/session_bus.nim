@@ -183,6 +183,10 @@ proc stop*(bus: var SessionBus) =
       p.close()
     except OSError: discard
   bus.processes.setLen 0
+  # A bus that never started (a default `SessionBus`) has no directory.
+  if bus.runtimeDir.len == 0:
+    bus.started = false
+    return
   # xdg-desktop-portal mounts the document portal's FUSE filesystem under
   # the runtime directory; it must be unmounted before the directory can go.
   for mount in ["doc"]:
