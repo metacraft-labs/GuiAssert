@@ -133,6 +133,10 @@ proc a11yActivationArgs*(runtimeDir, dbusDaemon, launcher: string): seq[string] 
     "</servicedir>\n  <include>" & xmlEscape(conf) & "</include>\n</busconfig>\n")
   @["--config-file=" & own]
 
+const gtkPortalBusName = "org.freedesktop.impl.portal.desktop.gtk"
+  ## The GTK backend's bus name (`DBusName` in xdg-desktop-portal-gtk's
+  ## `gtk.portal`).
+
 proc startPortals*(bus: var SessionBus; displayEnv: StringTableRef)
 proc stop*(bus: var SessionBus)
 
@@ -201,6 +205,24 @@ proc startPortals*(bus: var SessionBus; displayEnv: StringTableRef) =
   let portalGtk = requireEnvPath("GUI_ASSERT_XDG_DESKTOP_PORTAL_GTK")
   for k, v in displayEnv: bus.env[k] = v
   bus.launch(portalGtk, @["--replace"], bus.runtimeDir / "portal-gtk.log")
+  # The frontend only once the backend owns its bus name (`DBusName` in the
+  # backend's `gtk.portal`). A frontend that starts first asks the bus to
+  # start the backend itself; the bus activates the package's service file
+  # with the environment the bus daemon was started with, not the session's
+  # display, that copy exits, and the frontend then never exports Settings
+  # ("No such interface org.freedesktop.portal.Settings"). On a loaded host
+  # the backend can take seconds to reach the bus.
+  let backendDeadline = epochTime() + 15
+  while true:
+    let (owned, code) = bus.call(@["gdbus", "call", "--session", "-d",
+      "org.freedesktop.DBus", "-o", "/org/freedesktop/DBus", "-m",
+      "org.freedesktop.DBus.NameHasOwner", gtkPortalBusName])
+    if code == 0 and owned.strip == "(true,)": break
+    if epochTime() > backendDeadline:
+      let log = try: readFile(bus.runtimeDir / "portal-gtk.log").strip except IOError: ""
+      raise newException(OSError, "the GTK portal backend did not take its bus name " &
+                         gtkPortalBusName & " in 15 s: " & log)
+    sleep(50)
   bus.launch(portal, @["--replace"], bus.runtimeDir / "portal.log")
   let deadline = epochTime() + 15
   while true:

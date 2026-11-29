@@ -363,3 +363,40 @@ suite "the private session bus":
       bus.stop()
       removeRuntimeTree(dir)
     check processesUsing(dir).len == 0
+
+if "sway" in targetNames:
+  suite "the private session's portals":
+
+    test "the portal frontend starts only once its GTK backend is on the bus":
+      # A frontend that starts before its backend has taken its bus name
+      # asks the bus to start the backend itself. The bus activates the
+      # package's service file with the environment the bus daemon was
+      # started with (the caller's, not the session's display), that copy
+      # cannot open a display and exits, and the frontend then exports no
+      # Settings at all ("No such interface org.freedesktop.portal.Settings").
+      # On a loaded host the backend can take seconds to start. Here the
+      # pinned backend is started 3 s late, by a wrapper kept beside its
+      # portal definitions, and the caller's WAYLAND_DISPLAY names no display
+      # in the session, as for the first session a process starts.
+      let real = getEnv("GUI_ASSERT_XDG_DESKTOP_PORTAL_GTK")
+      check fileExists(real)
+      let fake = createTempDir("guienv-slow-gtk-", "", "/tmp")
+      createDir(fake / "libexec")
+      createSymlink(real.parentDir.parentDir / "share", fake / "share")
+      let slow = fake / "libexec" / real.extractFilename
+      writeFile(slow, "#!/bin/sh\nsleep 3\nexec " & quoteShell(real) & " \"$@\"\n")
+      setFilePermissions(slow, {fpUserRead, fpUserWrite, fpUserExec})
+      let t = newSwayTarget(640, 480)
+      try:
+        withEnv("GUI_ASSERT_XDG_DESKTOP_PORTAL_GTK", slow):
+          withEnv("WAYLAND_DISPLAY", "no-such-display"):
+            t.start()
+        # `start` returns once the settings portal answers a read.
+        check t.started
+      except EnvError as e:
+        checkpoint e.msg
+        check false
+      finally:
+        t.stop()
+        removeFile(fake / "share")
+        removeDir(fake)
