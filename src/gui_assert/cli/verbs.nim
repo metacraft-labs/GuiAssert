@@ -874,7 +874,8 @@ proc verbScreenshot(e: VerbEnv): JsonNode =
 proc recordRequest(e: VerbEnv, blocking: bool): RecordRequest =
   result = RecordRequest(session: e.session, target: e.captureTarget(),
                          outPath: e.resolvePath(e.inv.require("out")),
-                         fps: e.inv.floatFlag("fps", 0.0, 240.0, loInclusive = false).get(defaultFps))
+                         fps: e.inv.floatFlag("fps", 0.0, 240.0, loInclusive = false).get(defaultFps),
+                         noCursor: e.inv.has("no-cursor"))
   if blocking:
     result.durationMs = some(parseIntValue("--duration-ms", e.inv.require("duration-ms"),
                                            1, 86_400_000))

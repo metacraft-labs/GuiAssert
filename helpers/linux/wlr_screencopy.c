@@ -5,7 +5,7 @@
  * GuiAssert's `linux-wlr` capture backend records with this helper.
  *
  *   wlr_screencopy record --output NAME [--region X,Y,W,H] --fps F
- *                         --report FILE -- ENCODER...
+ *                         [--no-cursor] --report FILE -- ENCODER...
  *
  * NAME is the wl_output's name (wl_output version 4, the name sway's IPC
  * reports); the region is in the output's own logical coordinates
@@ -301,13 +301,18 @@ static int wait_copy(struct wl_display *d, struct copy *c) {
 
 /* Copy one frame of the output (or the region of it) into `buf`: 1 done,
  * 0 stopped before it was, -1 failed, -2 the connection broke. */
+/* Whether the compositor draws the pointer into the frames (`--no-cursor`
+ * clears it: a video whose pointer is drawn afterwards must not show two). */
+static int overlay_cursor = 1;
+
 static int copy_frame(struct wl_display *d, struct wl_output *o, const int *region,
                       struct shm_buffer *buf, struct copy *out) {
   struct copy c = {.buf = buf};
   struct zwlr_screencopy_frame_v1 *frame =
-      region ? zwlr_screencopy_manager_v1_capture_output_region(manager, 1, o, region[0],
-                                                                  region[1], region[2], region[3])
-              : zwlr_screencopy_manager_v1_capture_output(manager, 1, o);
+      region ? zwlr_screencopy_manager_v1_capture_output_region(manager, overlay_cursor, o,
+                                                                  region[0], region[1],
+                                                                  region[2], region[3])
+              : zwlr_screencopy_manager_v1_capture_output(manager, overlay_cursor, o);
   zwlr_screencopy_frame_v1_add_listener(frame, &frame_listener, &c);
   int r = wait_copy(d, &c);
   zwlr_screencopy_frame_v1_destroy(frame);
@@ -438,6 +443,8 @@ static int record(int argc, char **argv) {
     }
     else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc)
       fps = atof(argv[++i]);
+    else if (strcmp(argv[i], "--no-cursor") == 0)
+      overlay_cursor = 0;
     else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc)
       report_path = argv[++i];
     else if (strcmp(argv[i], "--") == 0) {

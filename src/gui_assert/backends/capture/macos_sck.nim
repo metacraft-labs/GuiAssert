@@ -474,8 +474,9 @@ proc startRecording(cfg: MacosSckConfig, req: RecordRequest): Recording =
     ensurePrivateDir(controlDir)
   statusPath = controlDir / "status"
   tmp = outputTemp(outPath, id, ".mp4")
-  let args = @["record", "--out", tmp, "--status", statusPath, "--fps", $req.fps,
+  var args = @["record", "--out", tmp, "--status", statusPath, "--fps", $req.fps,
                "--srgb", "--timeout", "20"] & t.args
+  if req.noCursor: args.add "--no-cursor"
   var st: RecorderStatus
   try:
     try:

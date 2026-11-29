@@ -133,7 +133,7 @@ proc record(cfg: LinuxCaptureConfig, req: RecordRequest): Recording =
       let tmp = outputTemp(linuxPortalPipewireName, outPath, id, ".mp4")
       let status = controlDir / "status"
       RecorderLaunch(
-        argv: cfg.helperArgs(status, true) & @["--fps", fpsText(req.fps), "--"] &
+        argv: cfg.helperArgs(status, not req.noCursor) & @["--fps", fpsText(req.fps), "--"] &
           rawRgbEncoder(ffmpeg, "%W%", "%H%", req.fps, tmp),
         tmpPath: tmp, statusPath: status, startedStates: @["streaming"],
         source: ImageSource(kind: iskDisplay, id: none(string), session: some(req.session))))

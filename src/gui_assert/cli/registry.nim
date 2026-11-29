@@ -350,9 +350,9 @@ const
     VerbSpec(name: "screenshot", flags: @[("out", fkValue)] & targetFlags &
       @[("own-pixels", fkSwitch), ("no-cursor", fkSwitch), ("secret-stdin", fkSwitch)]),
     VerbSpec(name: "record", flags: @[("out", fkValue), ("duration-ms", fkValue)] &
-      targetFlags & @[("fps", fkValue)]),
+      targetFlags & @[("fps", fkValue), ("no-cursor", fkSwitch)]),
     VerbSpec(name: "record-start", flags: @[("out", fkValue)] & targetFlags &
-      @[("fps", fkValue)]),
+      @[("fps", fkValue), ("no-cursor", fkSwitch)]),
     VerbSpec(name: "record-stop", positionals: @["recording-id"]),
     VerbSpec(name: "recordings"),
     VerbSpec(name: "ocr", flags: @[("image", fkValue), ("out", fkValue)] & targetFlags &

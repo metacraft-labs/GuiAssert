@@ -152,6 +152,15 @@ suite "linux-wlr: reading sway's answers":
         "--fps", "12.500", "--report", "/s/status", "--"]
     check screencopyRecordArgs("/h/w", "HEADLESS-1", none(Rect), 10, "/s") ==
       @["/h/w", "record", "--output", "HEADLESS-1", "--fps", "10.000", "--report", "/s", "--"]
+    # By default a recording keeps the pointer as before: the request does not
+    # ask for it to be left out, and the compositor is not told to.
+    check not RecordRequest().noCursor
+    check "--no-cursor" notin screencopyRecordArgs("/h/w", "HEADLESS-1", none(Rect), 10, "/s")
+    # A recording whose pointer is drawn afterwards asks the compositor to
+    # leave its own out.
+    check screencopyRecordArgs("/h/w", "HEADLESS-1", none(Rect), 10, "/s", cursor = false) ==
+      @["/h/w", "record", "--output", "HEADLESS-1", "--no-cursor", "--fps", "10.000",
+        "--report", "/s", "--"]
     # The encoder every recorder helper feeds reads all it is given (stdin)
     # and takes the frame size the helper substitutes.
     let enc = rawRgbEncoder("ffmpeg", "%W%", "%H%", 10, "/o/x.mp4")
