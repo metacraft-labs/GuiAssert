@@ -24,7 +24,8 @@
 ## The headless sway target is also checked to run its compositor on its own
 ## session bus, started directly rather than through a bus launcher. Beyond
 ## the shared suite: a start that fails leaves no process and no runtime
-## directory behind.
+## directory behind; and GNOME Shell's GL drivers come from the pinned mesa,
+## never from the host's /run/opengl-driver.
 ##
 ## NEGATIVE CONTROLS: a stopped target makes `windows` and pointer operations
 ## fail BY NAME (`EnvError` naming the target and operation); an unknown
@@ -289,3 +290,39 @@ suite "a target whose start fails leaves nothing behind":
       let dir = failedStartDir()
       withEnv("GUI_ASSERT_XDG_DESKTOP_PORTAL", "/nonexistent/xdg-desktop-portal"):
         newSwayTarget(640, 480, runtimeDir = dir).checkFailedStartLeavesNothing(dir)
+
+if "gnome" in targetNames:
+  suite "the headless GNOME target's drivers":
+
+    test "GNOME Shell renders with the pinned mesa, never the host's driver directory":
+      # Mutter needs an EGL and a GBM driver. They must come from the
+      # packages GuiAssert pins, not from /run/opengl-driver (a NixOS host's
+      # system drivers, and on any other host nothing, so the shell cannot
+      # start there).
+      let t = newGnomeTarget(640, 480)
+      t.start()
+      let dir = t.sessionEnv["XDG_RUNTIME_DIR"]
+      var maps = ""
+      for p in processesNaming(dir):
+        # nixpkgs wraps the program, so it is told by its arguments.
+        let args = readProcFile("/proc/" & $p.pid & "/cmdline").split('\0')
+        if args.len > 1 and args[0].endsWith("gnome-shell") and "--headless" in args:
+          maps = readProcFile("/proc/" & $p.pid & "/maps", 1 shl 24)
+      t.stop()
+      check maps.len > 0
+      check "/run/opengl-driver" notin maps
+      # Mesa's EGL vendor library or its GBM backend, from the mesa that
+      # GuiAssert's shell wrapper (GUI_ASSERT_GNOME_SHELL) names. On a NixOS
+      # host /run/opengl-driver resolves into the Nix store as well, so a
+      # store path alone would not tell the pinned mesa from the host's.
+      let wrapper = readFile(getEnv("GUI_ASSERT_GNOME_SHELL"))
+      var mesa: seq[string]
+      for line in maps.splitLines:
+        let f = line.splitWhitespace
+        if f.len >= 6 and f[5].startsWith("/nix/store/") and
+            (f[5].endsWith("/libEGL_mesa.so.0.0.0") or f[5].endsWith("/gbm/dri_gbm.so")):
+          mesa.add f[5].split('/')[0 .. 3].join("/")
+      checkpoint mesa.join("\n")
+      check mesa.len > 0
+      for storeDir in mesa:
+        check (storeDir & "/") in wrapper

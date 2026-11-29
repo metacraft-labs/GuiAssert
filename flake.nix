@@ -51,6 +51,27 @@
               flag
           ) old.mesonFlags;
         });
+      # GNOME Shell with its GL drivers from the pinned mesa (the headless
+      # GNOME target). Mutter renders through EGL and GBM, and nixpkgs' libglvnd
+      # and libgbm look for their vendor files and backends only under
+      # /run/opengl-driver, which a NixOS host provisions and no other host
+      # has: there the shell finds no driver and exits ("Unable to initialize
+      # the Clutter backend: no available drivers found"). The loaders'
+      # environment variables name the pinned mesa instead, as nixGL-style
+      # wrappers do, so the shell never reads the host's driver directory.
+      # Only the shell gets them; the applications under test keep their own.
+      # Variables: libglvnd's EGL vendor selection
+      # (https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/master/src/EGL/icd_enumeration.md),
+      # mesa's GBM backend and DRI driver search paths
+      # (https://docs.mesa3d.org/envvars.html).
+      gnomeShellFor =
+        pkgs:
+        pkgs.writeShellScript "gnome-shell" ''
+          export __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
+          export GBM_BACKENDS_PATH=${pkgs.mesa}/lib/gbm
+          export LIBGL_DRIVERS_PATH=${pkgs.mesa}/lib/dri
+          exec ${pkgs.gnome-shell}/bin/gnome-shell "$@"
+        '';
     in
     {
       # The `guiassert` program, built twice from one main (spec §3.4, §9.2):
@@ -819,7 +840,8 @@
               export GUI_ASSERT_XDG_DESKTOP_PORTAL="${pkgs.xdg-desktop-portal}/libexec/xdg-desktop-portal"
               export GUI_ASSERT_XDG_DESKTOP_PORTAL_GTK="${pkgs.xdg-desktop-portal-gtk}/libexec/xdg-desktop-portal-gtk"
               export GUI_ASSERT_GSETTINGS_SCHEMAS="${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}/glib-2.0/schemas"
-              export GUI_ASSERT_GNOME_SHELL="${pkgs.gnome-shell}/bin/gnome-shell"
+              # GNOME Shell with its GL drivers from the pinned mesa (`gnomeShellFor`).
+              export GUI_ASSERT_GNOME_SHELL="${gnomeShellFor pkgs}"
               export GUI_ASSERT_XDG_DESKTOP_PORTAL_GNOME="${pkgs.xdg-desktop-portal-gnome}/libexec/xdg-desktop-portal-gnome"
               # The AT-SPI bus launcher (GS7), running the pinned dbus-daemon
               # (`atspiLauncherFor`): a Linux tree live test starts the
