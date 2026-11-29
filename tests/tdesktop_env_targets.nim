@@ -18,11 +18,14 @@
 ## MOCKS: none. Real compositors (sway; GNOME Shell with Mutter), a real
 ## dbus-daemon and a real xdg-desktop-portal.
 ##
+## The headless sway target is also checked to run its compositor on its own
+## session bus, started directly rather than through a bus launcher.
+##
 ## NEGATIVE CONTROLS: a stopped target makes `windows` and pointer operations
 ## fail BY NAME (`EnvError` naming the target and operation); an unknown
 ## fact, setting or key is refused rather than answered.
 
-import std/[os, osproc, strutils, tables, unittest]
+import std/[os, osproc, strtabs, strutils, tables, unittest]
 import gui_assert/desktop_env
 import gui_assert/desktop_env/[gnome, helpers, sway]
 
@@ -161,3 +164,48 @@ for name in getEnv("GUIENV_TARGETS", "sway,gnome").split(','):
         check e.operation == "windows"
       expect EnvError:
         t.pointerMove(10, 10)
+
+# ---------------------------------------------------------------------------
+# The headless sway target's own session
+# ---------------------------------------------------------------------------
+
+proc statFields(pid: int): seq[string] =
+  ## The fields of `/proc/<pid>/stat` after the command name (proc(5)):
+  ## [0] is the state, [1] the parent pid. Empty when the process is gone.
+  try:
+    let stat = readFile("/proc/" & $pid & "/stat")
+    stat[stat.rfind(')') + 1 .. ^1].splitWhitespace
+  except IOError, OSError:
+    @[]
+
+proc environOf(pid: int): StringTableRef =
+  ## The environment `pid` was started with (`/proc/<pid>/environ`).
+  result = newStringTable(modeCaseSensitive)
+  for entry in readFile("/proc/" & $pid & "/environ").split('\0'):
+    let eq = entry.find('=')
+    if eq > 0: result[entry[0 ..< eq]] = entry[eq + 1 .. ^1]
+
+if "sway" in getEnv("GUIENV_TARGETS", "sway,gnome").split(','):
+  suite "the headless sway target's session":
+
+    test "the compositor runs on the target's own session bus, not a launcher's":
+      # The compositor must not need a bus it did not get from the target:
+      # nixpkgs' `sway` wrapper, given no DBUS_SESSION_BUS_ADDRESS, runs it
+      # under `dbus-run-session`, whose daemon reads the host's
+      # /etc/dbus-1/session.conf and fails where there is none. So the
+      # compositor is the process the target started (its parent is this
+      # process, with no launcher between), and its bus is the target's.
+      let t = newSwayTarget(640, 480)
+      t.start()
+      let sock = t.sessionEnv["SWAYSOCK"].extractFilename   # sway-ipc.<uid>.<pid>.sock
+      let pid = parseInt(sock.split('.')[2])
+      check statFields(pid).len > 1
+      check statFields(pid)[1] == $getCurrentProcessId()
+      let env = environOf(pid)
+      check env.getOrDefault("DBUS_SESSION_BUS_ADDRESS") ==
+            t.sessionEnv["DBUS_SESSION_BUS_ADDRESS"]
+      t.stop()
+      # Stopped and reaped: no process of that pid is left running.
+      let after = statFields(pid)
+      check after.len == 0 or after[0] == "Z" or
+            after[1] != $getCurrentProcessId()

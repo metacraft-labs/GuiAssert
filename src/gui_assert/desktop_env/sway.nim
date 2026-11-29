@@ -1,7 +1,8 @@
 ## The headless sway target.
 ##
 ## A private sway on a headless output, with a private runtime directory, a
-## private session bus serving desktop settings (`session_bus`), a pointer DEVICE
+## private session bus that the compositor runs on and that serves desktop
+## settings (`session_bus`), a pointer DEVICE
 ## (`virtual_pointer`, wlroots' virtual-pointer protocol), a keyboard DEVICE
 ## held for the target's lifetime (`wayland_input hold-keyboard`, below),
 ## keys through `wtype` (the virtual-keyboard protocol), frames through
@@ -207,10 +208,25 @@ method start*(t: SwayTarget) =
     t.runtimeDir = createTempDir("guienv-", "", "/tmp")
   setFilePermissions(t.runtimeDir, {fpUserRead, fpUserWrite, fpUserExec})
   writeFile(t.runtimeDir / "sway.conf", t.swayConfig)
+  t.sessionEnv["XDG_RUNTIME_DIR"] = t.runtimeDir
+  # The session bus comes first and the compositor runs on it, as on a
+  # desktop. A compositor started without a bus brings its own: nixpkgs'
+  # `sway` wrapper then runs it under `dbus-run-session`, whose daemon reads
+  # the host's /etc/dbus-1/session.conf (absent where no system D-Bus is
+  # installed, and the compositor never starts) and which stands between
+  # this target and the compositor it has to stop. With the bus set, the
+  # wrapper execs the compositor directly. `startSessionBus` configures the
+  # daemon from its own package, never from the host. The portals need the
+  # display, so they start once sway is up.
+  try:
+    t.bus = startSessionBus(t.runtimeDir, "sway", t.sessionEnv, withPortals = false)
+  except OSError as e:
+    raise t.envError("start", "the session bus: " & e.msg)
   var env = newStringTable(modeCaseSensitive)
   for k, v in envPairs():
     if k notin ["WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "DBUS_SESSION_BUS_ADDRESS"]:
       env[k] = v
+  for k, v in t.bus.env: env[k] = v
   env["XDG_RUNTIME_DIR"] = t.runtimeDir
   env["WLR_BACKENDS"] = "headless"
   env["WLR_RENDERER"] = getEnv("WLR_RENDERER", "pixman")
@@ -220,6 +236,8 @@ method start*(t: SwayTarget) =
       quoteShell(t.runtimeDir / "sway.conf") & " >" &
       quoteShell(t.runtimeDir / "sway.log") & " 2>&1"], env = env)
   except OSError as e:
+    # As below: a failed `start` must not leave the bus behind.
+    t.bus.stop()
     raise t.envError("start", "cannot run sway: " & e.msg)
   let deadline = epochTime() + 10
   var socket = ""
@@ -234,6 +252,9 @@ method start*(t: SwayTarget) =
     if not t.sway.running or epochTime() > deadline:
       var listing: seq[string]
       for f in walkDir(t.runtimeDir): listing.add f.path.extractFilename
+      # A caller whose `start` raised may never call `stop`; the bus
+      # started above must not outlive the failed start.
+      t.bus.stop()
       raise t.envError("start", "sway did not start (running: " &
                        $t.sway.running & ", runtime dir: " & listing.join(" ") &
                        "):\n" & readFile(t.runtimeDir / "sway.log"))
@@ -246,9 +267,10 @@ method start*(t: SwayTarget) =
     putEnv(k, t.sessionEnv[k])
   delEnv("DISPLAY")
   try:
-    t.bus = startSessionBus(t.runtimeDir, "sway", t.sessionEnv)
+    t.bus.startPortals(t.sessionEnv)
   except OSError as e:
-    raise t.envError("start", "the session bus: " & e.msg)
+    t.bus.stop()
+    raise t.envError("start", "the portals: " & e.msg)
   for k, v in t.bus.env: t.sessionEnv[k] = v
   t.startPointer()
   t.startKeyboard()
@@ -309,10 +331,13 @@ method stop*(t: SwayTarget) =
     return
   t.bus.stop()
   if t.sway != nil:
-    # The compositor itself first. Without DBUS_SESSION_BUS_ADDRESS the
-    # packaged `sway` wrapper runs it under `dbus-run-session`, which does
-    # not pass SIGTERM on: terminating only the started process left the
-    # compositor running, reparented to init.
+    # The compositor itself first. `start` gives it the session bus, so
+    # nixpkgs' `sway` wrapper execs it and the started process is sway. The
+    # steps below still cover a launcher in front of it, which that wrapper
+    # is when no bus is set: it then runs the compositor under
+    # `dbus-run-session`, which does not pass SIGTERM on, and terminating
+    # only the started process left the compositor running, reparented to
+    # init.
     #
     # dbus-run-session ends its private bus only when the program it runs
     # exits (dbus-run-session(1)); a SIGTERM to dbus-run-session itself kills
