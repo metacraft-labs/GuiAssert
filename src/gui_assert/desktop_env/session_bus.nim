@@ -10,7 +10,9 @@
 ##     with the schemas pinned by GuiAssert's flake
 ##     (`GUI_ASSERT_GSETTINGS_SCHEMAS`);
 ##   * `xdg-desktop-portal-gtk` and `xdg-desktop-portal`, started directly
-##     (not bus-activated), the frontend told to prefer the GTK backend.
+##     (not bus-activated), the frontend told to prefer the GTK backend;
+##   * the AT-SPI bus, when a client asks for it, activated from the pinned
+##     launcher (`GUI_ASSERT_ATSPI_BUS_LAUNCHER`, `a11yActivationArgs`).
 ##
 ## Nothing on the host — its session bus, its dconf database, its portals —
 ## is read or written.
@@ -86,6 +88,51 @@ proc sessionBusArgs*(dbusDaemon: string): seq[string] =
   if dbusDaemon.len > 0 and fileExists(conf): @["--config-file=" & conf]
   else: @["--session"]
 
+proc xmlEscape(s: string): string =
+  ## `s` as XML character data.
+  for c in s:
+    case c
+    of '&': result.add "&amp;"
+    of '<': result.add "&lt;"
+    of '>': result.add "&gt;"
+    else: result.add c
+
+proc a11yActivationArgs*(runtimeDir, dbusDaemon, launcher: string): seq[string] =
+  ## How to start `dbusDaemon` as a session bus that activates `launcher`
+  ## for `org.a11y.Bus`, the AT-SPI bus launcher.
+  ##
+  ## A GTK program on the bus (the GTK portal backend, GNOME Shell) asks for
+  ## `org.a11y.Bus` as it starts, and the bus activates whatever its service
+  ## directories name for it. Those are `$XDG_DATA_DIRS/dbus-1/services`
+  ## (`<standard_session_servicedirs/>`): at-spi2-core's own launcher from
+  ## the toolkit's package, or the host's. nixpkgs builds that launcher to
+  ## run its accessibility bus with `/run/current-system/sw/bin/dbus-broker-launch`
+  ## (or `dbus-daemon`), a path only a NixOS host has; elsewhere it owns
+  ## the name but answers every `GetAddress` with an error, and no other
+  ## launcher can then take the name. So the bus is given a configuration
+  ## of its own: a service directory under `runtimeDir` naming `launcher`,
+  ## listed before the package configuration's standard directories (the
+  ## first directory that names a service wins: D-Bus Specification,
+  ## "Message Bus Starting Services"; dbus-daemon(1), `<servicedir>`), then
+  ## that configuration itself. Falls back to `sessionBusArgs` when
+  ## `launcher` is "" or the daemon's package has no session configuration.
+  ##
+  ## https://dbus.freedesktop.org/doc/dbus-specification.html#message-bus-starting-services
+  let conf = dbusDaemon.parentDir.parentDir / "share" / "dbus-1" / "session.conf"
+  if launcher.len == 0 or dbusDaemon.len == 0 or not fileExists(conf):
+    return sessionBusArgs(dbusDaemon)
+  # Not `<runtimeDir>/dbus-1`, which the daemon keeps for transient services.
+  let services = runtimeDir / "bus-config" / "services"
+  createDir(services)
+  writeFile(services / "org.a11y.Bus.service",
+            "[D-BUS Service]\nName=org.a11y.Bus\nExec=" & launcher & "\n")
+  let own = runtimeDir / "bus-config" / "session.conf"
+  writeFile(own, "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus " &
+    "Configuration 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/" &
+    "busconfig.dtd\">\n<busconfig>\n  <servicedir>" & xmlEscape(services) &
+    "</servicedir>\n  <include>" & xmlEscape(conf) & "</include>\n</busconfig>\n")
+  @["--config-file=" & own]
+
 proc startPortals*(bus: var SessionBus; displayEnv: StringTableRef)
 proc stop*(bus: var SessionBus)
 
@@ -124,7 +171,12 @@ proc startSessionBus*(runtimeDir, desktopName: string;
   for (k, v) in extraEnv: result.env[k] = v
 
   let dbusDaemon = findExe("dbus-daemon")
-  result.launch(dbusDaemon, sessionBusArgs(dbusDaemon) & @["--nofork",
+  # The AT-SPI bus launcher a client's activation runs (`a11yActivationArgs`):
+  # the pinned one, when GuiAssert's shell or package names it.
+  let launcher = getEnv("GUI_ASSERT_ATSPI_BUS_LAUNCHER")
+  let busArgs = a11yActivationArgs(runtimeDir, dbusDaemon,
+                                   if fileExists(launcher): launcher else: "")
+  result.launch(dbusDaemon, busArgs & @["--nofork",
                 "--address=unix:path=" & busSocket], runtimeDir / "dbus.log")
   let deadline = epochTime() + 5
   while not pathExists(busSocket):

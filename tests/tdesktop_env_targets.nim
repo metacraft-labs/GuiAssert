@@ -24,16 +24,17 @@
 ## The headless sway target is also checked to run its compositor on its own
 ## session bus, started directly rather than through a bus launcher. Beyond
 ## the shared suite: a start that fails leaves no process and no runtime
-## directory behind; and GNOME Shell's GL drivers come from the pinned mesa,
-## never from the host's /run/opengl-driver.
+## directory behind; GNOME Shell's GL drivers come from the pinned mesa,
+## never from the host's /run/opengl-driver; and the private session bus
+## activates the pinned AT-SPI bus launcher for a client that asks for it.
 ##
 ## NEGATIVE CONTROLS: a stopped target makes `windows` and pointer operations
 ## fail BY NAME (`EnvError` naming the target and operation); an unknown
 ## fact, setting or key is refused rather than answered.
 
-import std/[os, osproc, strtabs, strutils, tables, unittest]
+import std/[os, osproc, strtabs, strutils, tables, tempfiles, unittest]
 import gui_assert/desktop_env
-import gui_assert/desktop_env/[gnome, helpers, runtime_dir, sway]
+import gui_assert/desktop_env/[gnome, helpers, runtime_dir, session_bus, sway]
 
 const probeApp = "gui-assert-wm-probe"
 
@@ -326,3 +327,39 @@ if "gnome" in targetNames:
       check mesa.len > 0
       for storeDir in mesa:
         check (storeDir & "/") in wrapper
+
+suite "the private session bus":
+
+  test "a client's request for the AT-SPI bus activates the pinned launcher":
+    # GTK programs on the bus ask for `org.a11y.Bus`, and the bus activates
+    # what its service directories name. That must be the launcher GuiAssert
+    # pins (GUI_ASSERT_ATSPI_BUS_LAUNCHER), with its accessibility bus in the
+    # session's runtime directory: the toolkit's own at-spi2-core launcher
+    # runs a dbus-broker / dbus-daemon from a NixOS host's system path, and
+    # answers `GetAddress` with an error elsewhere.
+    let launcher = getEnv("GUI_ASSERT_ATSPI_BUS_LAUNCHER")
+    check fileExists(launcher)
+    let dir = createTempDir("guienv-", "", "/tmp")
+    var env = newStringTable(modeCaseSensitive)
+    env["XDG_RUNTIME_DIR"] = dir
+    var bus = startSessionBus(dir, "test", env, withPortals = false)
+    try:
+      # Auto-started by the call, as a toolkit's request is.
+      let (address, code) = bus.call(@["gdbus", "call", "--session", "-d", "org.a11y.Bus",
+        "-o", "/org/a11y/bus", "-m", "org.a11y.Bus.GetAddress"])
+      checkpoint address
+      check code == 0
+      check ("unix:path=" & dir & "/") in address
+      let (owner, ocode) = bus.call(@["gdbus", "call", "--session", "-d",
+        "org.freedesktop.DBus", "-o", "/org/freedesktop/DBus", "-m",
+        "org.freedesktop.DBus.GetConnectionUnixProcessID", "org.a11y.Bus"])
+      check ocode == 0
+      let pid = owner.multiReplace(("(uint32 ", ""), (",)", "")).strip
+      # The launcher's package (nixpkgs wraps the program in a script).
+      let exe = expandSymlink("/proc/" & pid & "/exe")
+      checkpoint exe
+      check exe.startsWith(launcher.parentDir.parentDir & "/")
+    finally:
+      bus.stop()
+      removeRuntimeTree(dir)
+    check processesUsing(dir).len == 0
