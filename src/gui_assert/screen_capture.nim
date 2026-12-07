@@ -591,6 +591,33 @@ proc detectSigningIdentity*(): string =
     if buckets[t].len > 0: return buckets[t]
   return "-"
 
+proc adHocSigningRefused*(app: string): bool =
+  ## True when this host has no signing identity and the caller did not ask
+  ## for an ad-hoc bundle. An ad-hoc signature keys the privacy grant on the
+  ## code bytes, so the next rebuild silently revokes it; a bundle is built
+  ## that way only when `GUIASSERT_CAPTURE_SIGN_IDENTITY=-` says so.
+  detectSigningIdentity() == "-" and getEnv("GUIASSERT_CAPTURE_SIGN_IDENTITY") != "-"
+
+proc adHocRefusalMessage*(app: string): string =
+  ## Why a bundle was not built ad-hoc, and the two ways on.
+  "refusing to build " & app & " ad-hoc: this host lists no code-signing " &
+    "identity (`security find-identity -v -p codesigning`), and an ad-hoc " &
+    "signature ties the macOS privacy grant to the code bytes, so every " &
+    "rebuild would revoke it without a word. Install an Apple Development " &
+    "identity (a free Apple ID provides one), or set " &
+    "GUIASSERT_CAPTURE_SIGN_IDENTITY=- to accept re-granting after each rebuild."
+
+proc codesignFailureRemedy*(output: string): string =
+  ## The remedy for a `codesign` failure whose cause is recognisable.
+  ## `errSecInternalComponent` is the signing key in a LOCKED keychain: an SSH
+  ## session's login keychain is locked even when the identity is listed.
+  if "errSecInternalComponent" in output:
+    "\nThe signing key is in a locked keychain (the login keychain is locked " &
+      "in an SSH session). Sign at the Mac's console, or run " &
+      "`security unlock-keychain ~/Library/Keychains/login.keychain-db` in " &
+      "this session first. Nothing was built ad-hoc instead."
+  else: ""
+
 proc designatedRequirement*(appPath: string): string =
   ## `codesign -d -r-` for `appPath`, reduced to the requirement expression
   ## (the `designated => ` prefix stripped). "" when it cannot be read.
@@ -657,6 +684,8 @@ proc ensureCaptureApp*(force = false): string =
     setFilePermissions(exe, {fpUserExec, fpUserRead, fpUserWrite,
                              fpGroupExec, fpGroupRead,
                              fpOthersExec, fpOthersRead})
+    if adHocSigningRefused(app):
+      raise newException(StillCaptureUnavailable, adHocRefusalMessage(app))
     let identity = detectSigningIdentity()
     var signArgs = @["--force", "--sign", identity,
                      "--identifier", bundleId, app]
@@ -669,7 +698,7 @@ proc ensureCaptureApp*(force = false): string =
     if sc != 0:
       raise newException(StillCaptureUnavailable,
         "codesign failed for " & app & " with identity '" & identity &
-        "' (" & $sc & "):\n" & so)
+        "' (" & $sc & "):\n" & so & codesignFailureRemedy(so))
     let dr = designatedRequirement(app)
     if dr.len == 0:
       raise newException(StillCaptureUnavailable,

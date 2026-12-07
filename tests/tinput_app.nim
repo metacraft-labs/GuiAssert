@@ -6,6 +6,7 @@
 import std/[os, strutils, unittest]
 import ../src/gui_assert/input
 import ../src/gui_assert/input_app
+import ../src/gui_assert/screen_capture
 
 suite "input_app: CGEventFlags":
 
@@ -181,3 +182,22 @@ suite "input_app: the bundle":
         discard postKeys(1, [charEvent('a')])
     else:
       check fileExists(inputHelperSource())
+
+suite "input_app: no silent ad-hoc bundle":
+
+  test "a locked keychain's codesign failure names its remedy":
+    let r = codesignFailureRemedy("GuiAssertInput.app: errSecInternalComponent")
+    check "locked keychain" in r
+    check "security unlock-keychain" in r
+    check codesignFailureRemedy("some other failure") == ""
+
+  test "no identity is refused unless ad-hoc is asked for":
+    let saved = getEnv("GUIASSERT_CAPTURE_SIGN_IDENTITY")
+    defer: putEnv("GUIASSERT_CAPTURE_SIGN_IDENTITY", saved)
+    putEnv("GUIASSERT_CAPTURE_SIGN_IDENTITY", "-")
+    check not adHocSigningRefused("/x/GuiAssertInput.app")
+    when hostOS != "macosx":
+      # No `security` here, so no identity: refused unless asked for.
+      delEnv("GUIASSERT_CAPTURE_SIGN_IDENTITY")
+      check adHocSigningRefused("/x/GuiAssertInput.app")
+    check "GUIASSERT_CAPTURE_SIGN_IDENTITY=-" in adHocRefusalMessage("/x/A.app")

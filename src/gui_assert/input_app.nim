@@ -430,6 +430,8 @@ proc ensureInputApp*(force = false): string =
     setFilePermissions(exe, {fpUserExec, fpUserRead, fpUserWrite,
                              fpGroupExec, fpGroupRead,
                              fpOthersExec, fpOthersRead})
+    if adHocSigningRefused(app):
+      raise newException(InputAppUnavailable, adHocRefusalMessage(app))
     let identity = detectSigningIdentity()
     let signArgs =
       if identity == "-":
@@ -441,7 +443,7 @@ proc ensureInputApp*(force = false): string =
     if sc != 0:
       raise newException(InputAppUnavailable,
         "codesign failed for " & app & " with identity '" & identity &
-        "' (" & $sc & "):\n" & so)
+        "' (" & $sc & "):\n" & so & codesignFailureRemedy(so))
     let dr = designatedRequirement(app)
     if dr.len == 0:
       raise newException(InputAppUnavailable,
