@@ -396,12 +396,13 @@ proc resolveInputHelper*(): string =
     raise newException(InputAppUnavailable, e.msg)
 
 proc ensureInputApp*(force = false): string =
-  ## Build, sign and return `GuiAssertInput.app`, as `ensureCaptureApp` does
-  ## for the capture bundle: rebuilt only when the helper is newer than the
-  ## bundled executable (or `force`), signed with
-  ## `screen_capture.detectSigningIdentity()`, and refused when a rebuild no
-  ## longer satisfies the designated requirement recorded at its first build —
-  ## the one condition under which the console grant stops applying.
+  ## Build, sign and return `GuiAssertInput.app` through
+  ## `screen_capture.installSignedBundle`, as `ensureCaptureApp` does for the
+  ## capture bundle: rebuilt only when the helper's content changed (or
+  ## `force`), assembled and signed in a staging copy with
+  ## `detectSigningIdentity()`, and installed only when that succeeded and
+  ## still satisfies the designated requirement recorded at its first build.
+  ## A failed rebuild leaves the installed bundle, and its grant, untouched.
   requireMacosInput("GuiAssert input")
   let envApp = getEnv("GUIASSERT_INPUT_APP")
   if envApp.len > 0:
@@ -410,54 +411,14 @@ proc ensureInputApp*(force = false): string =
       "GUIASSERT_INPUT_APP points at " & envApp & " but no bundle is there.")
   let helper = resolveInputHelper()
   let app = inputAppPath()
-  let macosDir = app / "Contents" / "MacOS"
-  let exe = macosDir / inputAppExecutable
-  let plist = app / "Contents" / "Info.plist"
-  let reqFile = app.parentDir / (defaultInputAppName & ".designated-requirement")
-  let bundleId = inputBundleId()
-  var needBuild = force or not fileExists(exe) or not fileExists(plist)
-  if not needBuild:
-    try:
-      needBuild = getLastModificationTime(helper) > getLastModificationTime(exe)
-    except OSError:
-      needBuild = true
-    if not needBuild and readFile(plist) != inputInfoPlist(bundleId):
-      needBuild = true
-  if needBuild:
-    createDir(macosDir)
-    writeFile(plist, inputInfoPlist(bundleId))
-    copyFile(helper, exe)
-    setFilePermissions(exe, {fpUserExec, fpUserRead, fpUserWrite,
-                             fpGroupExec, fpGroupRead,
-                             fpOthersExec, fpOthersRead})
-    if adHocSigningRefused(app):
-      raise newException(InputAppUnavailable, adHocRefusalMessage(app))
-    let identity = detectSigningIdentity()
-    let signArgs =
-      if identity == "-":
-        @["--force", "--sign", identity, "--identifier", bundleId, app]
-      else:
-        @["--force", "--sign", identity, "--identifier", bundleId,
-          "--timestamp=none", "--options", "runtime", app]
-    let (sc, so) = runTool("/usr/bin/codesign", signArgs, 180_000)
-    if sc != 0:
-      raise newException(InputAppUnavailable,
-        "codesign failed for " & app & " with identity '" & identity &
-        "' (" & $sc & "):\n" & so & codesignFailureRemedy(so))
-    let dr = designatedRequirement(app)
-    if dr.len == 0:
-      raise newException(InputAppUnavailable,
-        "could not read the designated requirement of " & app &
-        " after signing; refusing to pretend the grant is durable.")
-    if not fileExists(reqFile):
-      writeFile(reqFile, dr & "\n")
-    elif not satisfiesRequirement(app, readFile(reqFile).strip()):
-      raise newException(InputAppUnavailable,
-        "the rebuilt " & defaultInputAppName & " no longer satisfies the " &
-        "designated requirement recorded at " & reqFile & ". Any grant " &
-        "given to the previous build no longer applies. Current requirement:\n  " &
-        dr & "\n\n" & inputGrantInstructions(app))
-  app
+  try:
+    installSignedBundle(app, helper, inputAppExecutable,
+      inputInfoPlist(inputBundleId()), inputBundleId(),
+      app.parentDir / (defaultInputAppName & ".designated-requirement"),
+      app.parentDir / (defaultInputAppName & ".helper-sha1"),
+      inputGrantInstructions(app), force)
+  except BundleInstallError as e:
+    raise newException(InputAppUnavailable, e.msg)
 
 proc runInputApp*(args: seq[string]; reportPath: string;
                   timeoutMs = 60_000): InputReport =

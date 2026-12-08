@@ -3,7 +3,7 @@
 ## macOS: these run on every host. The bundle itself is exercised on a Mac,
 ## with the grant given at its console.
 
-import std/[os, strutils, unittest]
+import std/[os, strutils, tempfiles, unittest]
 import ../src/gui_assert/input
 import ../src/gui_assert/input_app
 import ../src/gui_assert/screen_capture
@@ -201,3 +201,46 @@ suite "input_app: no silent ad-hoc bundle":
       delEnv("GUIASSERT_CAPTURE_SIGN_IDENTITY")
       check adHocSigningRefused("/x/GuiAssertInput.app")
     check "GUIASSERT_CAPTURE_SIGN_IDENTITY=-" in adHocRefusalMessage("/x/A.app")
+
+suite "helper bundles: never modified in place, rebuilt only for new content":
+
+  test "an identical helper recompiled later does not need a rebuild":
+    let dir = createTempDir("gui_assert_bundle_", "")
+    defer: removeDir(dir)
+    writeFile(dir / "a", "helper bytes")
+    sleep(20)
+    writeFile(dir / "b", "helper bytes")   # newer, same content
+    let da = helperDigest(dir / "a")
+    check da.len > 0
+    check da == helperDigest(dir / "b")
+    check not bundleNeedsBuild(false, true, "plist", "plist", da,
+                               helperDigest(dir / "b"))
+
+  test "new content, a changed plist, a missing executable or force rebuild":
+    check bundleNeedsBuild(false, true, "p", "p", "x", "y")
+    check bundleNeedsBuild(false, true, "p", "q", "x", "x")
+    check bundleNeedsBuild(false, false, "p", "p", "x", "x")
+    check bundleNeedsBuild(true, true, "p", "p", "x", "x")
+    check bundleNeedsBuild(false, true, "p", "p", "", "x")
+
+  test "a failed signature leaves the installed bundle exactly as it was":
+    # A real failure, not a mock: off macOS `codesign` does not exist, so the
+    # signature step fails after the staging copy was assembled.
+    let dir = createTempDir("gui_assert_bundle_", "")
+    defer: removeDir(dir)
+    let app = dir / "Installed.app"
+    createDir(app / "Contents" / "MacOS")
+    writeFile(app / "Contents" / "MacOS" / "exe", "the granted executable")
+    writeFile(app / "Contents" / "Info.plist", "old plist")
+    writeFile(dir / "helper", "a newer helper")
+    let saved = getEnv("GUIASSERT_CAPTURE_SIGN_IDENTITY")
+    defer: putEnv("GUIASSERT_CAPTURE_SIGN_IDENTITY", saved)
+    putEnv("GUIASSERT_CAPTURE_SIGN_IDENTITY", "-")
+    when hostOS != "macosx":
+      expect BundleInstallError:
+        discard installSignedBundle(app, dir / "helper", "exe", "new plist",
+          "com.example.t", dir / "req", dir / "digest", "grant text")
+      check readFile(app / "Contents" / "MacOS" / "exe") == "the granted executable"
+      check readFile(app / "Contents" / "Info.plist") == "old plist"
+      check not dirExists(app & ".staging")
+      check not fileExists(dir / "digest")
