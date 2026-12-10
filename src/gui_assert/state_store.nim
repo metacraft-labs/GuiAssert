@@ -275,7 +275,7 @@ proc processAlive*(pid: int): bool =
       # gone. Any other failure to open it, such as access denied on a live
       # process, is not evidence of a death: reporting one made serve say a
       # live session host had exited while the CLI, reading a moment later,
-      # saw it running (the liveness mismatch in GuiAssert-pm).
+      # saw it running.
       const errInvalidParameter = 87'i32
       return int32(osLastError()) != errInvalidParameter
     var code: int32

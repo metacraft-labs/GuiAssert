@@ -408,7 +408,8 @@
       WinLibs GCC 16.1.0 and ffmpeg 8.0, each SHA-256-pinned. ffmpeg is 8.0
       because the grey conversion in =src/gui_assert/core/image.nim= reproduces
       ffmpeg 8.0's fixed-point range expansion; 7.1.1 differs by 150,542 pixels
-      (GuiAssert-pm issue 2026-11-11-png-gray-conversion-differs-from-windows-ffmpeg,
+      (one grey level apart on each, seen as =tcore_png='s all-colours grey
+      check failing on the Windows runner; ffmpeg 8.0 pinned as the reference,
       decided 2026-11-17). Hashes of the 8.0 archive measured 2026-11-17;
       =ci/windows/run-core-suite.ps1= runs
       =tests/core_suite.txt=, the list =just test-core= runs. The contract

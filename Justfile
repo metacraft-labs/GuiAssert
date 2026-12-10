@@ -29,9 +29,10 @@
 #                    build/parity/linux-parity.json (inside `nix develop`).
 # `just test-contract` - the contract suite (tests/contract_suite.txt) against
 #                    the REAL built binaries, run once per binary.
-# `just lint`      - check the public library and shipping vision CLI
-#                    entrypoints with `nim check` (required by the workspace
-#                    pre-commit hook).
+# `just lint`      - check that no tracked file cites a private repository
+#                    (`just lint-public-docs`), then the public library and
+#                    shipping vision CLI entrypoints with `nim check`
+#                    (required by the workspace pre-commit hook).
 
 default: test
 
@@ -142,7 +143,14 @@ analyze VIDEO OUT="vision-out":
     ./src/gui_assert_vision analyze {{VIDEO}} --out {{OUT}}
 
 # Required by the workspace's pre-commit hook (`just lint`). Checks the public
-# library and the shipping vision CLI entrypoints with the owning compiler.
-lint:
+# library and the shipping vision CLI entrypoints with the owning compiler,
+# after the public-docs boundary below.
+lint: lint-public-docs
     nim check src/gui_assert.nim
     nim check src/gui_assert_vision.nim
+
+# This repository is public: no tracked file may cite a private repository
+# (code comments, tests, README and plans explain the reason in their own
+# words). Needs only bash and git.
+lint-public-docs:
+    bash tests/test_public_docs_boundary.sh

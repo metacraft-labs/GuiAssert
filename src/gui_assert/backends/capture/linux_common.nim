@@ -465,9 +465,10 @@ proc rawRgbEncoder*(ffmpeg, width, height: string, fps: float, outPath: string):
   ##
   ## Lossless because a recording is the source of a video, not the video: a
   ## lossy capture is one more generation, and its 4:2:0 chroma blurred every
-  ## coloured glyph before the video was even composed (DemoVideoScript-pm
-  ## spec/Codec-Study.md §3). RGB 4:4:4 needs no even size, so nothing is
-  ## padded.
+  ## coloured glyph before the video was even composed: 4:2:0 keeps one
+  ## colour sample per 2x2 block of pixels, so a one-pixel coloured stroke is
+  ## averaged with the background around it. RGB 4:4:4 keeps every pixel's
+  ## colour and needs no even size, so nothing is padded.
   @[ffmpeg, "-v", "error", "-nostdin", "-y",
     "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", width & "x" & height,
     "-r", fpsText(fps), "-i", "-",

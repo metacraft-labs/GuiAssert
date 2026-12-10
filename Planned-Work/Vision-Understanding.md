@@ -1,7 +1,8 @@
 # GuiAssert Vision Understanding
 
 Status: **planned** · Owner: campaign extension of "The Flame" home-demo work ·
-Related: [[Home-Demo-Screencast.milestones.org]] (codetracer-specs/Marketing),
+Related: the home-demo screencast (a scripted product demo recorded from the
+screen, whose recordings this initiative reads),
 [[../src/gui_assert/ocr.nim]], [[../src/gui_assert/image_math.nim]],
 [[../src/gui_assert/ffmpeg_tools.nim]], [[../src/gui_assert/window_layout.nim]].
 

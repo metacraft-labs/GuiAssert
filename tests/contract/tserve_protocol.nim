@@ -46,7 +46,8 @@ proc retryFs(op: proc () {.closure.}) =
   ## violation) or "Access is denied" for a moment. The retry is for that
   ## transient error only; every other error is raised at once, and a
   ## scanner that holds the file past the bound still fails the test with the
-  ## original error. The external cause is recorded in GuiAssert-pm.
+  ## original error. The scanner is outside this test's control, which is why
+  ## the test tolerates it instead of removing the cause.
   var delay = 20
   var waited = 0
   while true:
