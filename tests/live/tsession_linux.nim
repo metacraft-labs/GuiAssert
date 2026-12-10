@@ -373,9 +373,16 @@ suite "linux-gnome: a private headless GNOME Shell":
 # VNC
 # ---------------------------------------------------------------------------
 
+proc tcpTable(path: string): seq[TcpSocketRow] =
+  ## /proc/net/tcp or tcp6. A kernel built without IPv6 has no tcp6, and
+  ## then no IPv6 listener either: an empty table, as `session-start`'s own
+  ## check reads it.
+  if path == "/proc/net/tcp6" and not fileExists(path): return @[]
+  parseProcNetTcp(readFile(path))
+
 proc listeners(port: int): tuple[v4, v6: seq[TcpSocketRow]] =
-  (listenersOn(parseProcNetTcp(readFile("/proc/net/tcp")), port),
-   listenersOn(parseProcNetTcp(readFile("/proc/net/tcp6")), port))
+  (listenersOn(tcpTable("/proc/net/tcp"), port),
+   listenersOn(tcpTable("/proc/net/tcp6"), port))
 
 proc vncServerSockets(st, name: string): seq[string] =
   ## The socket inodes the session's VNC server (x11vnc or wayvnc, found by
@@ -392,8 +399,8 @@ proc vncServerSockets(st, name: string): seq[string] =
 proc serverTcpListeners(st, name: string): seq[TcpSocketRow] =
   ## Every listening TCP socket (IPv4 and IPv6, any port) of the session's
   ## VNC server.
-  tcpListenersOf(parseProcNetTcp(readFile("/proc/net/tcp")),
-                 parseProcNetTcp(readFile("/proc/net/tcp6")), vncServerSockets(st, name))
+  tcpListenersOf(tcpTable("/proc/net/tcp"), tcpTable("/proc/net/tcp6"),
+                 vncServerSockets(st, name))
 
 template checkVnc(backend, name: string, st, work: string,
                   launch: proc (title: string): seq[string]) =
@@ -459,6 +466,11 @@ template checkVncSocket(backend, name: string, st, work: string,
   let title = "Vnc Probe " & nonce()
   let before = readFrameUnix(path)
   check before.width == 640 and before.height == 480
+  # A viewer that reconnects sees the same, current frame (§6.5), not
+  # whatever the server held before (a server that captures only while a
+  # client is connected answered the second connection with another frame).
+  let sameFrame = readFrameUnix(path).rgb == before.rgb
+  check sameFrame
   let d = mustRun(@["--session", name, "app-launch", "--wait-window-ms", "20000", "--"] &
                   launch(title), env)
   let (cx, cy) = centreOf(d["window"])
@@ -470,6 +482,9 @@ template checkVncSocket(backend, name: string, st, work: string,
     if near(after.pixel(cx, cy), colourA) or msSince(t0) > 10_000: break
     sleep(100)
   check near(after.pixel(cx, cy), colourA)
+  # Every viewer that connects after that sees the window too, at once.
+  for _ in 1 .. 3:
+    check near(readFrameUnix(path).pixel(cx, cy), colourA)
   stopSession(st, name)
   check not fileExists(path) and not dirExists(rt)
 
