@@ -29,7 +29,8 @@
 #                    build/parity/linux-parity.json (inside `nix develop`).
 # `just test-contract` - the contract suite (tests/contract_suite.txt) against
 #                    the REAL built binaries, run once per binary.
-# `just lint`      - check that no tracked file cites a private repository
+# `just lint`      - check that no tracked file names a private
+#                    project-management or specifications repository
 #                    (`just lint-public-docs`), then the public library and
 #                    shipping vision CLI entrypoints with `nim check`
 #                    (required by the workspace pre-commit hook).
@@ -154,8 +155,10 @@ lint: lint-public-docs
     nim check src/gui_assert.nim
     nim check src/gui_assert_vision.nim
 
-# This repository is public: no tracked file may cite a private repository
-# (code comments, tests, README and plans explain the reason in their own
-# words). Needs only bash and git.
+# This repository is public: no tracked file may name a private
+# project-management or specifications repository (code comments, tests,
+# README and plans explain the reason in their own words). The self-test runs
+# the check against planted citations first. Needs only bash and git.
 lint-public-docs:
+    bash tests/test_public_docs_boundary_selftest.sh
     bash tests/test_public_docs_boundary.sh
