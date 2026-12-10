@@ -350,28 +350,34 @@ proc unusedOwnedPort(): Socket =
   result = newSocket()
   result.bindAddr(Port(0), "127.0.0.1")
 
-proc timedStop(state: ptr MockState,
-               th: var Thread[ptr MockState]): ref CatchableError =
-  ## Stops the server and returns what the stop raised, or nil. The stop
-  ## must return in finite time: the worker leaves through its 100 ms poll,
-  ## not when a client finishes. The bound only tells the two apart.
+proc timedStop(state: ptr MockState, th: var Thread[ptr MockState]):
+    tuple[error: ref CatchableError, took: Duration] =
+  ## Stops the server; returns what the stop raised (nil if nothing) and how
+  ## long it took. The stop must return in finite time: the worker leaves
+  ## through its 100 ms poll, not when a client finishes. The tests' 10 s
+  ## bound only tells the two apart.
   let started = getMonoTime()
   try:
     stopMockServer(state, th)
   except CatchableError as e:
-    result = e
-  check getMonoTime() - started < initDuration(seconds = 10)
+    result.error = e
+  result.took = getMonoTime() - started
 
-proc checkStopReleasesHalfRequest(half: string) =
-  ## Stops the server while its worker reads a client that sent `half` and
-  ## stays connected: the stop returns, the worker is gone, nothing is
-  ## recorded and the client is closed without an answer.
+template checkStopReleasesHalfRequest(request: string) {.dirty.} =
+  ## Stops the server while its worker reads a client that sent `request`,
+  ## an incomplete one, and stays connected: the stop returns, the worker is
+  ## gone, nothing is recorded and the client is closed without an answer.
+  ## A template, not a proc, so that each failed check fails the test it is
+  ## expanded in; dirty, so that a failure names `state` and `half`.
+  let half = request
   var state = MockState()
   var th = startMockServer(addr state)
   let client = openHalfRequest(addr state, half)
   defer: client.close()
   check state.received.load() == half.len
-  check timedStop(addr state, th) == nil
+  let stop = timedStop(addr state, th)
+  check stop.error == nil
+  check stop.took < initDuration(seconds = 10)
   check not th.running
   check state.requests.len == 0 # neither the half request nor the wake
   check closedUnanswered(client)
@@ -392,9 +398,10 @@ suite "appium mock server shutdown":
     defer: unused.close()
     state.wakePort = int(unused.getLocalAddr()[1])
     check not portIsFree(state.port) # the probe sees the open listener
-    let wakeError = timedStop(addr state, th)
+    let stop = timedStop(addr state, th)
+    check stop.took < initDuration(seconds = 10)
     # The refused wake connection's own error, raised after the cleanup.
-    check wakeError != nil and wakeError of OSError
+    check stop.error != nil and stop.error of OSError
     check not th.running # the worker was joined
     check portIsFree(state.port) # the listener was closed
     check state.requests.len == 0
@@ -410,8 +417,9 @@ suite "appium mock server shutdown":
     defer: client.close()
     check state.received.load() == half.len
     check not portIsFree(state.port) # the probe sees the open listener
-    let wakeError = timedStop(addr state, th)
-    check wakeError != nil and wakeError of OSError
+    let stop = timedStop(addr state, th)
+    check stop.took < initDuration(seconds = 10)
+    check stop.error != nil and stop.error of OSError
     check not th.running
     check portIsFree(state.port)
     check state.requests.len == 0
