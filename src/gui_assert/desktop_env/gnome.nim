@@ -95,6 +95,10 @@ proc eval*(t: GnomeTarget; js: string): JsonNode =
   ## Evaluate `js` (an expression) inside GNOME Shell and return its value.
   ## The result is written by the shell to a file as JSON rather than parsed
   ## out of `Eval`'s reply, whose string quoting is GVariant's.
+  # `start` evaluates before it marks the target started, so the test is for
+  # the session `start` gives the target (its bus), not for `started`.
+  if t.bus.env.isNil:
+    raise t.envError("eval", "the target is not started")
   inc t.evalSeq
   let outPath = t.runtimeDir / ("eval-" & $t.evalSeq & ".json")
   let wrapped = "(function(){ const GLib = imports.gi.GLib; " &
@@ -321,6 +325,7 @@ proc metaWindow(w: EnvWindow): string =
     $w.pid & " && (m.get_wm_class() || '') === " & escapeJson(w.appId) & ")"
 
 proc onWindow(t: GnomeTarget; w: EnvWindow; operation, action: string) =
+  t.requireStarted(operation)
   let done = t.eval("(() => { const m = " & metaWindow(w) &
     "; if (!m) return false; " & action & "; return true; })()")
   if not done.getBool:
@@ -481,6 +486,7 @@ proc restoreSettings(t: GnomeTarget) =
   t.changedSettings.setLen 0
 
 method configure*(t: GnomeTarget; setting, value: string) =
+  t.requireStarted("configure " & setting)
   let key = t.settingKey(setting)
   t.guardConfigure(setting)
   if t.attached:

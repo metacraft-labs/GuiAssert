@@ -1,14 +1,17 @@
 ## GUIENV-M1 — the target interface's pure parts, with no compositor:
 ## PPM decoding (what `grim -t ppm` writes), rectangle helpers, and the
 ## base contract's NAMED refusal (`EnvError` carrying target and
-## operation) for an operation a backend does not implement.
+## operation) for an operation a backend does not implement; and, on
+## Linux, the real sway and GNOME targets refusing by name every operation
+## that needs their session while they are not started (nothing is started
+## here: no compositor, display or session bus is needed).
 ##
 ## MOCKS: one, justified. `NoBackend` is a target that implements nothing,
 ## so that the base methods' refusals are observable; it stands in for no
 ## real component — it IS the case under test ("a backend that cannot do
 ## X fails by name").
 
-import std/unittest
+import std/[strutils, unittest]
 import gui_assert/desktop_env
 
 type NoBackend = ref object of TargetEnvironment
@@ -45,3 +48,53 @@ suite "GUIENV-M1 — target interface":
   test "spawn refuses a target that is not started":
     let t = NoBackend(name: "none")
     expect EnvError: discard t.spawn(@["true"])
+
+when defined(linux):
+  import gui_assert/desktop_env/[gnome, sway]
+
+  proc refusal(op: proc ()): ref EnvError =
+    ## The `EnvError` that `op` raises, or nil when it returns normally.
+    try: op()
+    except EnvError as e: return e
+
+  suite "GUIENV-M1 — a backend target that is not started":
+    # A target gets its session (and so the bus `configure` writes through)
+    # from `start`; before that, `configure` must fail by name as `fact`,
+    # `windows` and `spawn` do, not reach for a session that does not exist.
+    let targets = @[
+      ("sway", TargetEnvironment(newSwayTarget())),
+      ("sway", TargetEnvironment(attachSwayTarget(allowConfigure = true))),
+      ("gnome", TargetEnvironment(newGnomeTarget())),
+      ("gnome", TargetEnvironment(attachGnomeTarget(allowConfigure = true)))]
+
+    test "configure refuses by name":
+      for (name, t) in targets:
+        let e = refusal(proc () = t.configure("buttonLayout", ":close"))
+        check e != nil
+        if e != nil:
+          check e.target == name
+          check e.operation == "configure buttonLayout"
+          check "not started" in e.msg
+        check t.changedSettings.len == 0
+
+    test "control: fact refuses by name":
+      for (name, t) in targets:
+        let e = refusal(proc () = discard t.fact("buttonLayout"))
+        check e != nil
+        if e != nil:
+          check e.target == name
+          check e.operation == "fact buttonLayout"
+
+    test "GNOME's window operations refuse by name":
+      let w = EnvWindow(appId: "absent", pid: 1)
+      for t in [newGnomeTarget(), attachGnomeTarget(allowConfigure = true)]:
+        for (operation, op) in [
+            ("placeWindow", proc () = t.placeWindow(w, 0, 0)),
+            ("setFullscreen", proc () = t.setFullscreen(w, true)),
+            ("focusWindow", proc () = t.focusWindow(w)),
+            ("eval", proc () = discard t.eval("1"))]:
+          let e = refusal(op)
+          check e != nil
+          if e != nil:
+            check e.target == "gnome"
+            check e.operation == operation

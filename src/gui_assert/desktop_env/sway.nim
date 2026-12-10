@@ -563,6 +563,10 @@ proc restoreSettings(t: SwayTarget) =
   t.changedSettings.setLen 0
 
 method configure*(t: SwayTarget; setting, value: string) =
+  # The session whose settings this changes is the one `start` gave the
+  # target; before that there is none to write through.
+  if not t.started:
+    raise t.envError("configure " & setting, "the target is not started")
   let key = t.settingKey(setting)
   t.guardConfigure(setting)
   if t.attached:
