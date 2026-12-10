@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GADV-2 gate: no workspace repository imports a module that left GuiAssert.
 
-The video-production modules moved to DemoVideoStudio. This scans every git
+The video-production modules moved to a separate tool. This scans every git
 repository directly under a workspace directory (default: the parent of this
 checkout) for a Nim import of one of them through `gui_assert/`, at a given ref
 (default HEAD; `--ref origin/agents` scans what is published), and lists each
@@ -60,7 +60,7 @@ def self_test():
         repo.mkdir()
         git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
         git("init", "-q")
-        (repo / "ok.nim").write_text("import gui_assert/ocr\nimport demo_video_studio/media\n")
+        (repo / "ok.nim").write_text("import gui_assert/ocr\nimport video_production/media\n")
         git("add", "-A"); git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "clean", "--no-verify")
         clean = scan(root, "HEAD")
         (repo / "planted.nim").write_text("import gui_assert/media\n")

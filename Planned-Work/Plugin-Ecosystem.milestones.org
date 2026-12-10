@@ -12,10 +12,8 @@
 
   The video-production modules, the plugin contracts among them
   (=TalkingHeadProvider=, =SpeechSynthesisProvider=), moved to
-  [[https://github.com/metacraft-labs/DemoVideoStudio][DemoVideoStudio]]
-  with their history: =src/demo_video_studio/talking_head/core.nim= and
-  =src/demo_video_studio/speech_synthesis/core.nim=. The plugins keep their
-  =GuiAssert-*= names and build against DemoVideoStudio's contract. The
+  a separate, private tool with their history. The plugins keep their
+  =GuiAssert-*= names and build against that tool's contract. The
   paths below are the ones the work was done on.
 
 * Introduction

@@ -8,12 +8,12 @@ It captures the screen and windows, reads them (OCR, layout detection, image
 math, accessibility trees), and delivers OS-level input, through one JSON contract
 (the `guiassert` program below) and a Nim library.
 
-**Video production lives in [DemoVideoStudio](https://github.com/metacraft-labs/DemoVideoStudio).**
+**Video production lives in a separate, private tool.**
 The timeline editor and its web UI, composition (`media`), narration
 (`speech_synthesis`), the presenter overlay (`talking_head`, `avatar_track`,
 `emotive`), the per-stage artifact project, the storyboard and the keyframe-script
 parser and driver moved there with their history. The talking-head and speech
-provider plugins (`GuiAssert-*`) build against DemoVideoStudio's plugin contract.
+provider plugins (`GuiAssert-*`) build against that tool's plugin contract.
 What every module that runs ffmpeg shares — finding the binary and naming files to
 it — stays here, in `gui_assert/ffmpeg_tools`.
 

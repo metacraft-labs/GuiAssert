@@ -3,8 +3,7 @@
 ## Re-exports GuiAssert's modules (OCR, image math, capture, input, window
 ## layout) and hosts the visual-assertion harness. The video-production
 ## modules (the editor, composition, narration, the presenter overlay, the
-## keyframe-script parser and driver) live in DemoVideoStudio now
-## (https://github.com/metacraft-labs/DemoVideoStudio).
+## keyframe-script parser and driver) live in a separate, private tool now.
 ##
 ##
 ##   * `GuiAssertHarness` — owns the latest-frame source and OCR/SSIM
