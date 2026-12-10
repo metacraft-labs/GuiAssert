@@ -1272,6 +1272,15 @@ measured on it (GS11); the workflow says so in a comment. No workflow runs on th
 `just test-contract`, and full CI runs on the promotion pull request into `dev`.
 Details are in GS1.
 
+Every Nix leg runs both original entrypoints, `just test` and `nimble test`.
+The two Linux legs also run the Linux live suites (`just test-live-tesseract`,
+`just test-desktop-env`, `just test-live-linux`) and the parity harness
+(`just test-parity-linux`), which start their own private display servers and
+need no host display. A test recipe no CI step runs is
+listed in the workflow's header as manual-only with its reason (the TCC-gated
+`just test-live-macos`, §9.4, among them); `just test` fails when a test recipe
+or a `nimble test` file is neither run nor listed.
+
 ## 11. What stays in Agent Harbor
 
 GuiAssert is mechanism. Agent Harbor keeps every policy decision, including:
