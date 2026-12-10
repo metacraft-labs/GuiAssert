@@ -32,8 +32,9 @@ nix develop -c nimble test
 ```
 
 `nimble test` and `just test` both enter `scripts/run-default-tests.sh`, while
-retaining their existing declared populations: 19 package-task unit files for
-Nimble; 20 default unit files plus 16 contract invocations for Just. The runner
+retaining their existing declared populations: 20 package-task unit files for
+Nimble; 21 default unit files plus 16 contract invocations for Just. CI runs
+both on every Nix leg. The runner
 preserves every compiler failure and rejects an empty or partial suite before it
 starts. It also requires every `std/unittest` invocation to report at least one
 executed case (and the custom test to print its exact positive verdict), so a
