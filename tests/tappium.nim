@@ -9,7 +9,8 @@
 ## A second suite, gated behind `-d:appiumLive`, talks to a real Appium
 ## server at `$APPIUM_URL` (or `http://127.0.0.1:4723` by default).
 
-import std/[atomics, json, nativesockets, net, options, os, strutils, unittest]
+import std/[atomics, json, monotimes, nativesockets, net, options, os, strutils,
+            times, unittest]
 import ../src/gui_assert/appium
 
 # ---------------------------------------------------------------------------
@@ -59,36 +60,68 @@ type
   MockState = object
     sock: Socket
     port: int
+    wakePort: int
+      ## Where stopMockServer's wake connection goes: the listener's own
+      ## port. The failed-wake control points it at an unused port.
     requests: seq[Recorded]
     stopping: Atomic[bool]
+    received: Atomic[int]
+      ## Bytes the worker has read from its clients, so a test can wait until
+      ## the worker has read all a client sent and is waiting for more.
+
+  MockStopping = object of CatchableError
+    ## `stopping` was set while the worker waited on an accepted client.
 
 var mockState {.threadvar.}: ptr MockState
 
-proc readLineSocket(client: Socket): string =
+proc awaitClient(state: ptr MockState, client: Socket, write = false) =
+  ## The stopping boundary of an accepted client, the same 100 ms poll as
+  ## the listener's: returns once the next recv, or with `write` the
+  ## response, will not block, and raises MockStopping once `stopping` is
+  ## set. So a client that sends half a request and stays connected cannot
+  ## hold the worker. The client socket is unbuffered (see startMockServer),
+  ## so every byte not yet read is one the poll can see.
+  while not state[].stopping.load():
+    var fds = @[client.getFd()]
+    let ready =
+      if write: selectWrite(fds, timeout = 100)
+      else: selectRead(fds, timeout = 100)
+    if ready < 0:
+      raiseOSError(osLastError())
+    if ready == 0 or state[].stopping.load():
+      continue
+    return
+  raise newException(MockStopping, "the mock server is stopping")
+
+proc readLineSocket(state: ptr MockState, client: Socket): string =
   ## Read a single CRLF-terminated line from the socket.
   result = ""
   while true:
     var ch: char
+    awaitClient(state, client)
     let n = client.recv(addr ch, 1)
     if n <= 0:
       return
     result.add ch
+    state[].received.atomicInc()
     if result.endsWith("\r\n"):
       return
 
-proc recvExact(client: Socket, n: int): string =
+proc recvExact(state: ptr MockState, client: Socket, n: int): string =
   result = ""
   while result.len < n:
     var buf = newString(n - result.len)
+    awaitClient(state, client)
     let got = client.recv(buf.cstring, buf.len)
     if got <= 0:
       return
     result.add buf[0 ..< got]
+    state[].received.atomicInc(got)
 
 proc handleClient(state: ptr MockState, client: Socket) =
   ## Parse one HTTP/1.1 request and respond.  Keeps things minimal —
   ## just enough to record what the Appium client puts on the wire.
-  let requestLine = readLineSocket(client).strip()
+  let requestLine = readLineSocket(state, client).strip()
   if requestLine.len == 0:
     client.close()
     return
@@ -100,7 +133,7 @@ proc handleClient(state: ptr MockState, client: Socket) =
   let path = parts[1]
   var contentLength = 0
   while true:
-    let header = readLineSocket(client)
+    let header = readLineSocket(state, client)
     let trimmed = header.strip()
     if trimmed.len == 0:
       break
@@ -108,7 +141,7 @@ proc handleClient(state: ptr MockState, client: Socket) =
       let v = trimmed.split(':')[1].strip()
       try: contentLength = parseInt(v) except ValueError: discard
   let body =
-    if contentLength > 0: recvExact(client, contentLength)
+    if contentLength > 0: recvExact(state, client, contentLength)
     else: ""
   state[].requests.add Recorded(verb: verb, path: path, body: body)
 
@@ -128,6 +161,7 @@ proc handleClient(state: ptr MockState, client: Socket) =
                  "Content-Type: application/json\r\n" &
                  "Content-Length: " & $respBody.len & "\r\n" &
                  "Connection: close\r\n\r\n" & respBody
+  awaitClient(state, client, write = true)
   client.send(response)
   client.close()
 
@@ -144,7 +178,10 @@ proc mockServerThread(state: ptr MockState) {.thread.} =
         continue
       var client: Socket
       state[].sock.accept(client)
-      handleClient(state, client)
+      try:
+        handleClient(state, client)
+      except MockStopping:
+        client.close() # stopping: leave without answering
     except OSError:
       break
 
@@ -157,12 +194,17 @@ proc pickFreePort(): int =
 
 proc startMockServer(state: ptr MockState): Thread[ptr MockState] =
   let port = pickFreePort()
-  state[].sock = newSocket()
+  # Unbuffered, and so are the clients it accepts: each recv is a single read
+  # of what has arrived, which the poll before it (awaitClient) has seen. A
+  # buffered recv keeps reading until it has every byte it asked for.
+  state[].sock = newSocket(buffered = false)
   state[].sock.setSockOpt(OptReuseAddr, true)
   state[].sock.bindAddr(Port(port), "127.0.0.1")
   state[].sock.listen()
   state[].port = port
+  state[].wakePort = port
   state[].stopping.store(false)
+  state[].received.store(0)
   state[].requests = @[]
   createThread(result, mockServerThread, state)
 
@@ -170,20 +212,21 @@ proc stopMockServer(state: ptr MockState, th: var Thread[ptr MockState]) =
   ## Stops the worker and waits for it. Closing the listening socket is not
   ## enough to stop it: on Linux, close(2) on a socket another thread is
   ## blocked in accept(2) on does not wake that thread (macOS does wake it,
-  ## with an error), so the join would wait forever. One connection of our
-  ## own wakes the accept on every platform; the worker reads EOF, closes it
-  ## and, seeing `stopping`, leaves its loop. Only then is the socket closed.
-  ## The wake connect is bounded by a timeout, and a failure to connect is not
-  ## fatal: the worker may already have left accept, and the join still runs.
+  ## with an error), so the join would wait forever. The worker instead
+  ## polls the listener, and any client it is serving, every 100 ms, and
+  ## once `stopping` is set it leaves without accepting or answering. One
+  ## connection of our own, bounded by a 1000 ms timeout, wakes the
+  ## listener's poll at once. If that wake fails, the worker still leaves
+  ## through its poll: the join and the listener's close run in `finally`,
+  ## and then the wake's error propagates.
   state[].stopping.store(true)
   try:
     let waker = newSocket()
     defer: waker.close()
-    waker.connect("127.0.0.1", Port(state[].port), timeout = 1000)
-  except CatchableError:
-    discard # the worker already left accept (e.g. it failed and exited)
-  joinThread(th)
-  try: state[].sock.close() except CatchableError: discard
+    waker.connect("127.0.0.1", Port(state[].wakePort), timeout = 1000)
+  finally:
+    joinThread(th)
+    state[].sock.close()
 
 suite "appium HTTP wire protocol against mock server":
 
@@ -262,6 +305,117 @@ suite "appium HTTP wire protocol against mock server":
     expect AppiumError:
       session.setWindowBounds(0, 0, 100, 100)
     session.terminateSession()
+
+# ---------------------------------------------------------------------------
+# Mock server shutdown: while the worker reads a client that sent part of a
+# request and stays connected, and when the wake connection fails.
+# ---------------------------------------------------------------------------
+
+proc openHalfRequest(state: ptr MockState, half: string): Socket =
+  ## A real loopback client that sends `half`, an incomplete request, and
+  ## stays connected. Returns once the worker has read all of `half`, so it
+  ## is waiting for the rest when the test stops the server.
+  result = newSocket()
+  result.connect("127.0.0.1", Port(state[].port))
+  result.send(half)
+  for _ in 1 .. 5000:
+    if state[].received.load() >= half.len:
+      break
+    sleep(1)
+
+proc closedUnanswered(client: Socket): bool =
+  ## True when the server has closed `client` without sending it a byte.
+  ## Raises TimeoutError if the connection is still open after 1 s.
+  var reply = ""
+  discard client.recv(reply, 1, timeout = 1000)
+  reply.len == 0
+
+proc portIsFree(port: int): bool =
+  ## True when a new loopback listener can take `port`. It sets
+  ## SO_REUSEADDR as the mock's listener does, so only a listener still
+  ## bound there makes the port busy, not connections it left closing.
+  let probe = newSocket()
+  defer: probe.close()
+  probe.setSockOpt(OptReuseAddr, true)
+  try:
+    probe.bindAddr(Port(port), "127.0.0.1")
+    probe.listen()
+    result = true
+  except OSError:
+    result = false
+
+proc unusedOwnedPort(): Socket =
+  ## A loopback port the test owns, bound and never listening: genuinely
+  ## unused, so a connection to it is refused.
+  result = newSocket()
+  result.bindAddr(Port(0), "127.0.0.1")
+
+proc timedStop(state: ptr MockState,
+               th: var Thread[ptr MockState]): ref CatchableError =
+  ## Stops the server and returns what the stop raised, or nil. The stop
+  ## must return in finite time: the worker leaves through its 100 ms poll,
+  ## not when a client finishes. The bound only tells the two apart.
+  let started = getMonoTime()
+  try:
+    stopMockServer(state, th)
+  except CatchableError as e:
+    result = e
+  check getMonoTime() - started < initDuration(seconds = 10)
+
+proc checkStopReleasesHalfRequest(half: string) =
+  ## Stops the server while its worker reads a client that sent `half` and
+  ## stays connected: the stop returns, the worker is gone, nothing is
+  ## recorded and the client is closed without an answer.
+  var state = MockState()
+  var th = startMockServer(addr state)
+  let client = openHalfRequest(addr state, half)
+  defer: client.close()
+  check state.received.load() == half.len
+  check timedStop(addr state, th) == nil
+  check not th.running
+  check state.requests.len == 0 # neither the half request nor the wake
+  check closedUnanswered(client)
+
+suite "appium mock server shutdown":
+
+  test "stop releases a worker waiting for the rest of a request's headers":
+    checkStopReleasesHalfRequest("POST /session HTTP/1.1\r\n")
+
+  test "stop releases a worker waiting for the rest of a request's body":
+    checkStopReleasesHalfRequest(
+      "POST /session HTTP/1.1\r\nContent-Length: 10\r\n\r\n{\"ca")
+
+  test "a failed wake propagates after the idle worker and listener stop":
+    var state = MockState()
+    var th = startMockServer(addr state)
+    let unused = unusedOwnedPort()
+    defer: unused.close()
+    state.wakePort = int(unused.getLocalAddr()[1])
+    check not portIsFree(state.port) # the probe sees the open listener
+    let wakeError = timedStop(addr state, th)
+    # The refused wake connection's own error, raised after the cleanup.
+    check wakeError != nil and wakeError of OSError
+    check not th.running # the worker was joined
+    check portIsFree(state.port) # the listener was closed
+    check state.requests.len == 0
+
+  test "a failed wake with half a request open releases worker and listener":
+    var state = MockState()
+    var th = startMockServer(addr state)
+    let unused = unusedOwnedPort()
+    defer: unused.close()
+    state.wakePort = int(unused.getLocalAddr()[1])
+    let half = "POST /session HTTP/1.1\r\n"
+    let client = openHalfRequest(addr state, half)
+    defer: client.close()
+    check state.received.load() == half.len
+    check not portIsFree(state.port) # the probe sees the open listener
+    let wakeError = timedStop(addr state, th)
+    check wakeError != nil and wakeError of OSError
+    check not th.running
+    check portIsFree(state.port)
+    check state.requests.len == 0
+    check closedUnanswered(client)
 
 # ---------------------------------------------------------------------------
 # Live suite — gated behind -d:appiumLive
