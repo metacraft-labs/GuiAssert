@@ -345,17 +345,38 @@ proc portIsFree(port: int): bool =
     result = false
 
 proc unusedOwnedPort(): Socket =
-  ## A loopback port the test owns, bound and never listening: genuinely
-  ## unused, so a connection to it is refused.
+  ## A loopback port the test owns, bound and never listening, so a
+  ## connection to it fails. How it fails is the kernel's choice: Linux
+  ## answers with a reset (ECONNREFUSED, an `OSError`); macOS drops the SYN
+  ## to a bound socket that is not listening, so the 1000 ms connect times
+  ## out (`TimeoutError`). The tests learn which with `wakeErrorAt`.
   result = newSocket()
   result.bindAddr(Port(0), "127.0.0.1")
+
+proc wakeErrorAt(port: int): ref CatchableError =
+  ## What the stop's wake connection raises on this platform when it is
+  ## pointed at `port`: the same connect, with the same 1000 ms timeout, as
+  ## `stopMockServer`'s. nil if it connected.
+  let probe = newSocket()
+  defer: probe.close()
+  try:
+    probe.connect("127.0.0.1", Port(port), timeout = 1000)
+  except CatchableError as e:
+    result = e
+
+template checkpointStopError(stop: untyped) =
+  ## `check` prints no operand values for a ref, so name the error the stop
+  ## raised before the checks that judge it.
+  if stop.error != nil:
+    checkpoint("the stop raised " & $stop.error.name & ": " & stop.error.msg)
 
 proc timedStop(state: ptr MockState, th: var Thread[ptr MockState]):
     tuple[error: ref CatchableError, took: Duration] =
   ## Stops the server; returns what the stop raised (nil if nothing) and how
   ## long it took. The stop must return in finite time: the worker leaves
   ## through its 100 ms poll, not when a client finishes. The tests' 10 s
-  ## bound only tells the two apart.
+  ## bound catches a stop that is slow but returns; a stop that never
+  ## returns hangs the test until the harness's own time limit.
   let started = getMonoTime()
   try:
     stopMockServer(state, th)
@@ -376,6 +397,7 @@ template checkStopReleasesHalfRequest(request: string) {.dirty.} =
   defer: client.close()
   check state.received.load() == half.len
   let stop = timedStop(addr state, th)
+  checkpointStopError(stop)
   check stop.error == nil
   check stop.took < initDuration(seconds = 10)
   check not th.running
@@ -397,11 +419,17 @@ suite "appium mock server shutdown":
     let unused = unusedOwnedPort()
     defer: unused.close()
     state.wakePort = int(unused.getLocalAddr()[1])
+    let expected = wakeErrorAt(state.wakePort)
+    check expected != nil # the wake fails on this platform, as intended
     check not portIsFree(state.port) # the probe sees the open listener
     let stop = timedStop(addr state, th)
+    checkpointStopError(stop)
     check stop.took < initDuration(seconds = 10)
-    # The refused wake connection's own error, raised after the cleanup.
-    check stop.error != nil and stop.error of OSError
+    # The failed wake connection's own error, raised after the cleanup: the
+    # same error this platform gives that connect (see `unusedOwnedPort`).
+    check stop.error != nil
+    check expected != nil and stop.error != nil and
+      stop.error.name == expected.name
     check not th.running # the worker was joined
     check portIsFree(state.port) # the listener was closed
     check state.requests.len == 0
@@ -416,10 +444,15 @@ suite "appium mock server shutdown":
     let client = openHalfRequest(addr state, half)
     defer: client.close()
     check state.received.load() == half.len
+    let expected = wakeErrorAt(state.wakePort)
+    check expected != nil # the wake fails on this platform, as intended
     check not portIsFree(state.port) # the probe sees the open listener
     let stop = timedStop(addr state, th)
+    checkpointStopError(stop)
     check stop.took < initDuration(seconds = 10)
-    check stop.error != nil and stop.error of OSError
+    check stop.error != nil
+    check expected != nil and stop.error != nil and
+      stop.error.name == expected.name
     check not th.running
     check portIsFree(state.port)
     check state.requests.len == 0
