@@ -51,6 +51,31 @@
               flag
           ) old.mesonFlags;
         });
+      # x11vnc whose `-unixsock` listener accepts every viewer (GS17,
+      # `--vnc-socket`; spec §6.5). x11vnc 0.9.17, and LibVNC/x11vnc master as
+      # of 2026-12-11, call accept(2) in `accept_unix` (src/inet.c) with an
+      # UNINITIALIZED `addrlen`. accept(2) reads `addrlen` as the size of the
+      # address buffer on entry
+      # (https://man7.org/linux/man-pages/man2/accept.2.html), and Linux
+      # takes the connection off the listen queue before it checks that size
+      # (`do_accept` -> `move_addr_to_user`, net/socket.c): when the stack
+      # holds a negative value there, accept fails with EINVAL and the
+      # connection it dequeued is closed. The viewer reads end-of-stream
+      # before the RFB banner, and x11vnc logs `accept_unix: accept: Invalid
+      # argument`. The stack value depends on what x11vnc ran just before, so
+      # a loaded host drops some reconnecting viewers and an idle one almost
+      # none (measured 2026-12-11 on a loaded host). The fix gives
+      # `addrlen` the buffer's size; `--replace-fail` fails the build once
+      # upstream changes the line, so the override is revisited then.
+      x11vncFor =
+        pkgs:
+        pkgs.x11vnc.overrideAttrs (old: {
+          postPatch = (old.postPatch or "") + ''
+            substituteInPlace src/inet.c --replace-fail \
+              'socklen_t fromlen;' \
+              'socklen_t fromlen = sizeof(struct sockaddr_un);'
+          '';
+        });
       # GNOME Shell with its GL drivers from the pinned mesa (the headless
       # GNOME target). Mutter renders through EGL and GBM, and nixpkgs' libglvnd
       # and libgbm look for their vendor files and backends only under
@@ -148,7 +173,7 @@
             xorg.xvfb
             openbox
             wayvnc
-            x11vnc
+            (x11vncFor pkgs)
           ];
           linuxHelpers = [
             "x11_probe"
@@ -764,7 +789,7 @@
             # (linux-xvfb).
             openbox
             wayvnc
-            x11vnc
+            (x11vncFor pkgs)
           ];
         in
         {

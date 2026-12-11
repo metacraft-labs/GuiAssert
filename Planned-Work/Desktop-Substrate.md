@@ -421,6 +421,15 @@ There are two endpoints, and a session has at most one:
   that the server process holds the listening socket bound to that path
   (/proc/net/unix), holds no listening TCP socket, and greets with an RFB
   banner there; otherwise the start fails (exit 5 / `session-failed`).
+  _Measured 2026-12-11 (GS17):_ x11vnc 0.9.17's `-unixsock` listener
+  dropped some connections before the banner, more often on a loaded host:
+  it passes accept(2) an uninitialized `addrlen`, and when that value is
+  negative Linux dequeues the connection, fails with EINVAL and closes it
+  (`accept_unix: accept: Invalid argument` in x11vnc's log). A viewer that
+  reconnected was refused. The flake builds x11vnc with `addrlen`
+  initialized (`x11vncFor` in `flake.nix`), and the packaged program and
+  the dev shell run that build. An unpatched x11vnc found elsewhere on the
+  `PATH` still has the defect.
 
 `--vnc` with `--vnc-socket` is exit 2 / `conflicting-arguments`. Both need
 the feature `session-vnc`: `linux-gnome` and the fixture offer neither (exit
