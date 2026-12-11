@@ -47,6 +47,7 @@ from std/posix import nil
 import ../contract/harness
 import ../live/linux_live
 from ../../src/gui_assert/backends/session/linux_private import taggedProcesses
+from ../../src/gui_assert/backends/capture/linux_common import processStartTime
 
 const
   appName = "guiassert-parity"
@@ -215,6 +216,10 @@ proc fixtureBin(work, toolkit: string): string =
 
 type Lab = object
   pid: int
+  startTime: string
+    ## The fixture's kernel start time (`processStartTime`) once it is on the
+    ## AT-SPI bus: with `pid` it names the launched process, never a process
+    ## that later reuses the pid.
   title: string
   windowId: string
 
@@ -235,6 +240,10 @@ proc launch(g: Ga, exe, gdkBackend: string, extra: seq[string] = @[]): Lab =
       raise newException(ScenarioFailure, "GS13-LINUX BLOCKED: the fixture never reached " &
         "the AT-SPI bus: " & short(r.raw))
     sleep(200)
+  result.startTime = processStartTime(result.pid)
+  if result.startTime.len == 0:
+    raise newException(ScenarioFailure, "GS13-LINUX BLOCKED: the fixture (pid " &
+      $result.pid & ") exited once it was on the AT-SPI bus")
 
 proc windowOf(g: Ga, lab: Lab): JsonNode =
   let ws = g.data(@["windows", "--pid", $lab.pid, "--title", lab.title])["windows"]
@@ -704,14 +713,26 @@ proc runOne(backend, toolkit: string, only: seq[string]): Run =
       let gone = g.call(@["session-info", name], inSession = false)
       s8.expect("session-info no longer finds it", gone.exit == 3, "exit " & $gone.exit)
       s8.expect("its record is gone", not fileExists(st / "sessions" / (name & ".json")))
+      # The session's processes end with session-stop; the fixture ends
+      # after them. app-launch started it into the session, not from the
+      # session's host, so it is not one of the session's tagged processes
+      # and nothing signals it: it exits when its display server goes away
+      # and its toolkit sees the connection drop, a moment after the stop
+      # returns (on a loaded host, longer). So both are waited for, within
+      # one deadline. The fixture is gone once its pid no longer names the
+      # process that was launched (`processStartTime` is "" for a process
+      # that is absent or a zombie). A zombie has exited: app-launch
+      # detaches the fixture (double fork), so reaping it is up to whatever
+      # it was reparented to (init or a subreaper), not to the session.
+      proc fixtureRuns(): bool =
+        lab.pid != 0 and processStartTime(lab.pid) == lab.startTime
       var left = taggedProcesses(tag)
       let deadline = epochTime() + 10
-      while left.len > 0 and epochTime() < deadline:
+      while (left.len > 0 or fixtureRuns()) and epochTime() < deadline:
         sleep(100)
         left = taggedProcesses(tag)
       s8.expect("no process of the session is left", left.len == 0, $left.len & " left")
-      s8.expect("the fixture is gone with it",
-        lab.pid == 0 or not dirExists("/proc/" & $lab.pid), $lab.pid)
+      s8.expect("the fixture is gone with it", not fixtureRuns(), $lab.pid)
       s8.expect("its runtime directory is gone", not dirExists(runtimeDir))
     except CatchableError, Defect:
       if s8.error.len == 0: s8.error = getCurrentExceptionMsg().short(400)
