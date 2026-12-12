@@ -112,7 +112,7 @@ def main(name: str, root: Path, arms: list, kill: list):
         tail = [l for l in (r.stdout + r.stderr).splitlines() if l.strip()][-3:]
         lines.append(f"{verdict:8} {a.id:6} {dt:6.1f}s  {a.why}")
         for t in tail:
-            lines.append(f"           | {scrub(t, root, build)[:160]}")
+            lines.append(f"          | {scrub(t, root, build)[:160]}")
         print(lines[-1 - len(tail)], flush=True)
     for s in subjects:
         assert sha(root / s) == recorded[s], f"{s} was not restored"

@@ -582,9 +582,9 @@ static int cursor(Display *d) {
   else
     printf("null");
   printf(",\"serial\":%lu,\"width\":%d,\"height\":%d,\"xhot\":%d,\"yhot\":%d,"
-         "\"x\":%d,\"y\":%d,\"mask\":[",
-         (unsigned long)ci->cursor_serial, ci->width, ci->height, ci->xhot, ci->yhot, ci->x,
-         ci->y);
+          "\"x\":%d,\"y\":%d,\"mask\":[",
+          (unsigned long)ci->cursor_serial, ci->width, ci->height, ci->xhot, ci->yhot, ci->x,
+          ci->y);
   for (int row = 0; row < ci->height; row++) {
     printf(row ? ",\"" : "\"");
     for (int col = 0; col < ci->width; col++) {

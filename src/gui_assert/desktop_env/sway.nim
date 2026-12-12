@@ -1,7 +1,8 @@
 ## The headless sway target.
 ##
 ## A private sway on a headless output, with a private runtime directory, a
-## private session bus serving desktop settings (`session_bus`), a pointer DEVICE
+## private session bus that the compositor runs on and that serves desktop
+## settings (`session_bus`), a pointer DEVICE
 ## (`virtual_pointer`, wlroots' virtual-pointer protocol), a keyboard DEVICE
 ## held for the target's lifetime (`wayland_input hold-keyboard`, below),
 ## keys through `wtype` (the virtual-keyboard protocol), frames through
@@ -163,6 +164,23 @@ proc startKeyboard(t: SwayTarget) =
   if not ok or line != "ok":
     raise t.envError("start", "the keyboard helper did not start: " & line)
 
+proc stopPointer(t: SwayTarget) =
+  ## End the pointer helper: `quit`, then SIGKILL if it has not exited 2 s
+  ## later (one that never became ready may not read its input).
+  if t.pointer == nil: return
+  try:
+    t.pointer.inputStream.writeLine("quit")
+    t.pointer.inputStream.flush()
+    discard t.pointer.waitForExit(2000)
+  except IOError, OSError: discard
+  try:
+    if t.pointer.running:
+      t.pointer.kill()
+      discard t.pointer.waitForExit(1000)
+    t.pointer.close()
+  except CatchableError: discard
+  t.pointer = nil
+
 proc stopKeyboard(t: SwayTarget) =
   ## End the held keyboard (SIGTERM, then SIGKILL after 2 s). Never raises.
   if t.keyboard == nil: return
@@ -191,6 +209,9 @@ proc startAttached(t: SwayTarget) =
   t.startPointer()
   t.started = true
 
+proc startHeadless(t: SwayTarget)
+proc teardownHeadless(t: SwayTarget)
+
 method start*(t: SwayTarget) =
   if t.started: return
   if t.attached:
@@ -205,12 +226,41 @@ method start*(t: SwayTarget) =
     createDir(t.runtimeDir)
   else:
     t.runtimeDir = createTempDir("guienv-", "", "/tmp")
+  # A caller whose `start` raised has no started target and need not call
+  # `stop`, so a failed start leaves nothing behind: whatever it launched
+  # (the session bus, sway, the portals, the input helpers) is ended and the
+  # runtime directory removed, exactly as `stop` does, before the error
+  # propagates.
+  try:
+    t.startHeadless()
+  except CatchableError:
+    t.teardownHeadless()
+    raise
+
+proc startHeadless(t: SwayTarget) =
+  ## The headless session, in `t.runtimeDir`. On a raise, whatever was
+  ## started so far is still recorded in `t`, for `teardownHeadless`.
   setFilePermissions(t.runtimeDir, {fpUserRead, fpUserWrite, fpUserExec})
   writeFile(t.runtimeDir / "sway.conf", t.swayConfig)
+  t.sessionEnv["XDG_RUNTIME_DIR"] = t.runtimeDir
+  # The session bus comes first and the compositor runs on it, as on a
+  # desktop. A compositor started without a bus brings its own: nixpkgs'
+  # `sway` wrapper then runs it under `dbus-run-session`, whose daemon reads
+  # the host's /etc/dbus-1/session.conf (absent where no system D-Bus is
+  # installed, and the compositor never starts) and which stands between
+  # this target and the compositor it has to stop. With the bus set, the
+  # wrapper execs the compositor directly. `startSessionBus` configures the
+  # daemon from its own package, never from the host. The portals need the
+  # display, so they start once sway is up.
+  try:
+    t.bus = startSessionBus(t.runtimeDir, "sway", t.sessionEnv, withPortals = false)
+  except OSError as e:
+    raise t.envError("start", "the session bus: " & e.msg)
   var env = newStringTable(modeCaseSensitive)
   for k, v in envPairs():
     if k notin ["WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "DBUS_SESSION_BUS_ADDRESS"]:
       env[k] = v
+  for k, v in t.bus.env: env[k] = v
   env["XDG_RUNTIME_DIR"] = t.runtimeDir
   env["WLR_BACKENDS"] = "headless"
   env["WLR_RENDERER"] = getEnv("WLR_RENDERER", "pixman")
@@ -246,9 +296,9 @@ method start*(t: SwayTarget) =
     putEnv(k, t.sessionEnv[k])
   delEnv("DISPLAY")
   try:
-    t.bus = startSessionBus(t.runtimeDir, "sway", t.sessionEnv)
+    t.bus.startPortals(t.sessionEnv)
   except OSError as e:
-    raise t.envError("start", "the session bus: " & e.msg)
+    raise t.envError("start", "the portals: " & e.msg)
   for k, v in t.bus.env: t.sessionEnv[k] = v
   t.startPointer()
   t.startKeyboard()
@@ -295,24 +345,29 @@ proc childPids(parent: int): seq[int] =
 method stop*(t: SwayTarget) =
   t.stopSpawned()
   t.restoreSettings()
-  if t.pointer != nil:
-    try:
-      t.pointer.inputStream.writeLine("quit")
-      t.pointer.inputStream.flush()
-      discard t.pointer.waitForExit(2000)
-    except IOError, OSError: discard
-    t.pointer.close()
-    t.pointer = nil
+  t.stopPointer()
   t.stopKeyboard()
   if t.attached:
     t.started = false
     return
-  t.bus.stop()
+  t.teardownHeadless()
+
+proc teardownHeadless(t: SwayTarget) =
+  ## End the headless session's input helpers, bus, portals and compositor,
+  ## and remove its runtime directory. Safe on a partly started session (a
+  ## failed `start`).
+  t.stopPointer()
+  t.stopKeyboard()
+  try: t.bus.stop()
+  except CatchableError: discard
   if t.sway != nil:
-    # The compositor itself first. Without DBUS_SESSION_BUS_ADDRESS the
-    # packaged `sway` wrapper runs it under `dbus-run-session`, which does
-    # not pass SIGTERM on: terminating only the started process left the
-    # compositor running, reparented to init.
+    # The compositor itself first. `start` gives it the session bus, so
+    # nixpkgs' `sway` wrapper execs it and the started process is sway. The
+    # steps below still cover a launcher in front of it, which that wrapper
+    # is when no bus is set: it then runs the compositor under
+    # `dbus-run-session`, which does not pass SIGTERM on, and terminating
+    # only the started process left the compositor running, reparented to
+    # init.
     #
     # dbus-run-session ends its private bus only when the program it runs
     # exits (dbus-run-session(1)); a SIGTERM to dbus-run-session itself kills
@@ -508,6 +563,10 @@ proc restoreSettings(t: SwayTarget) =
   t.changedSettings.setLen 0
 
 method configure*(t: SwayTarget; setting, value: string) =
+  # The session whose settings this changes is the one `start` gave the
+  # target; before that there is none to write through.
+  if not t.started:
+    raise t.envError("configure " & setting, "the target is not started")
   let key = t.settingKey(setting)
   t.guardConfigure(setting)
   if t.attached:

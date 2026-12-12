@@ -88,13 +88,24 @@ const gnomeMonitors = """[{"id": "0", "x": 0, "y": 0, "width": 1024, "height": 7
 const gnomeWindows = """[
   {"id": "7", "pid": 70, "app": "Text Editor", "appId": "org.example.Editor",
    "title": "notes.txt", "x": 30, "y": 60, "width": 320, "height": 200, "monitor": 0,
-   "layer": 2, "normalLayer": true, "minimized": false, "onScreen": true, "focused": true},
+   "layer": 2, "normalLayer": true, "minimized": false, "onScreen": true, "shown": true,
+   "focused": true},
   {"id": "8", "pid": 80, "app": null, "appId": "gui-assert-wm-probe", "title": null,
    "x": 0, "y": 0, "width": 10, "height": 10, "monitor": -1, "layer": 2,
-   "normalLayer": true, "minimized": true, "onScreen": false, "focused": false},
+   "normalLayer": true, "minimized": true, "onScreen": false, "shown": false,
+   "focused": false},
   {"id": "9", "pid": 90, "app": "Panel", "appId": null, "title": "dock",
    "x": 0, "y": 700, "width": 1024, "height": 68, "monitor": 0, "layer": 6,
-   "normalLayer": false, "minimized": false, "onScreen": true, "focused": false}]"""
+   "normalLayer": false, "minimized": false, "onScreen": true, "shown": true,
+   "focused": false},
+  {"id": "10", "pid": 100, "app": "Probe", "appId": "gui-assert-wm-probe",
+   "title": "just mapped", "x": 480, "y": 316, "width": 320, "height": 200, "monitor": 0,
+   "layer": 8, "normalLayer": false, "minimized": false, "onScreen": true, "shown": false,
+   "focused": false}]"""
+  ## Window 10 is the state measured on a loaded headless GNOME Shell between
+  ## a client's first buffer and Mutter's next stage update: known, titled,
+  ## on the active workspace, but not shown yet, and not in the stack
+  ## (`get_layer()` is `META_LAYER_LAST`, 8).
 
 proc ids(ws: seq[Window]): seq[string] =
   for w in ws: result.add w.id
@@ -152,6 +163,15 @@ suite "linux-wlr: reading sway's answers":
         "--fps", "12.500", "--report", "/s/status", "--"]
     check screencopyRecordArgs("/h/w", "HEADLESS-1", none(Rect), 10, "/s") ==
       @["/h/w", "record", "--output", "HEADLESS-1", "--fps", "10.000", "--report", "/s", "--"]
+    # By default a recording keeps the pointer as before: the request does not
+    # ask for it to be left out, and the compositor is not told to.
+    check not RecordRequest().noCursor
+    check "--no-cursor" notin screencopyRecordArgs("/h/w", "HEADLESS-1", none(Rect), 10, "/s")
+    # A recording whose pointer is drawn afterwards asks the compositor to
+    # leave its own out.
+    check screencopyRecordArgs("/h/w", "HEADLESS-1", none(Rect), 10, "/s", cursor = false) ==
+      @["/h/w", "record", "--output", "HEADLESS-1", "--no-cursor", "--fps", "10.000",
+        "--report", "/s", "--"]
     # The encoder every recorder helper feeds reads all it is given (stdin)
     # and takes the frame size the helper substitutes.
     let enc = rawRgbEncoder("ffmpeg", "%W%", "%H%", 10, "/o/x.mp4")
@@ -247,12 +267,16 @@ suite "linux-gnome: reading GNOME Shell's answers":
     check ds.len == 2 and ds[0].primary and ds[1].scale == 2.0
     check ds[1].bounds == rect(1024, 0, 800, 600)
     let ws = parseGnomeWindows(parseJson(gnomeWindows))
-    check ids(ws) == @["7", "8", "9"]
+    check ids(ws) == @["7", "8", "9", "10"]
     check ws[0].app == "Text Editor" and ws[0].appId == some("org.example.Editor")
     check ws[0].display == some("0") and ws[0].layer == 0 and ws[0].focused
     check ws[1].app == "gui-assert-wm-probe" and ws[1].minimized and not ws[1].onScreen
     check ws[1].display.isNone and ws[1].title.isNone
-    check ws[2].layer == 6
+    check ws[2].layer == 6 and ws[2].onScreen
+    # Not shown yet: on the active workspace and not minimized, but not on
+    # screen, so `app-launch --wait-window-ms` does not answer with it.
+    check ws[3].title == some("just mapped") and not ws[3].minimized
+    check not ws[3].onScreen and ws[3].layer == 8
     expect ValueError: discard parseGnomeWindows(newJObject())
     expect ValueError: discard parseGnomeDisplays(nil)
 
@@ -261,8 +285,9 @@ suite "linux_common: windows, regions, displays, files":
 
   test "filters: layer 0 and on screen by default, widened by the flags":
     check ids(filterWindows(ws, WindowFilter())) == @["7"]
+    check ids(filterWindows(ws, WindowFilter(allLayers: true))) == @["7", "9"]
     check ids(filterWindows(ws, WindowFilter(allLayers: true, includeOffscreen: true))) ==
-      @["7", "8", "9"]
+      @["7", "8", "9", "10"]
 
   test "filters: app exact, pid, title exact and case-sensitive substring":
     let all = WindowFilter(allLayers: true, includeOffscreen: true)

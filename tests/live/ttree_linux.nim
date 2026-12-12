@@ -506,8 +506,12 @@ proc featureOf(caps: JsonNode, name: string): JsonNode =
   newJNull()
 
 proc startBareBus(dir: string): Process =
-  ## A session bus with nothing on it (no AT-SPI bus, no portal).
-  result = startProcess(requireExe("dbus-daemon"), args = ["--session", "--nofork",
+  ## A session bus with nothing on it (no AT-SPI bus, no portal), configured
+  ## from the pinned dbus package (`sessionBusArgs`), never from the host's
+  ## /etc/dbus-1/session.conf, which a host without a system D-Bus
+  ## installation does not have.
+  let exe = requireExe("dbus-daemon")
+  result = startProcess(exe, args = sessionBusArgs(exe) & @["--nofork",
     "--address=unix:path=" & dir / "bare-bus"], options = {})
   let deadline = epochTime() + 5
   while not pathExists(dir / "bare-bus"):

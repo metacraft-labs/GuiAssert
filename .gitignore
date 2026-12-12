@@ -8,6 +8,7 @@ tests/tcapture
 tests/tappium
 tests/twindow_layout
 tests/tinput
+tests/tinput_app
 tests/tpacing
 tests/tcancel
 tests/tvideo_analysis

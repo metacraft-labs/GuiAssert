@@ -37,12 +37,17 @@ default: test
 
 # Run the complete counted population through the same strict runner used by
 # `nimble test`.
-test: test-dev-shell-ffmpeg
+test: test-dev-shell-ffmpeg test-ci-coverage
     bash scripts/run-default-tests.sh
 
 # The dev shell's ffmpeg can record an X display (x11grab), on Linux.
 test-dev-shell-ffmpeg:
     bash tests/test_dev_shell_ffmpeg_x11grab.sh
+
+# CI runs every test recipe and every `nimble test` file, or ci.yml lists the
+# recipe as manual-only with its reason (pure text check, no display).
+test-ci-coverage:
+    bash tests/test_ci_coverage.sh
 
 # The pure core: unit tests plus the purity rule of the desktop-substrate
 # spec (§3.2). Runs on every host; no TCC grant, display or network needed.
@@ -62,6 +67,8 @@ build-cli:
 # binary (GUIASSERT_CONTRACT_BIN), so `guiassert-fixture` -- the binary
 # consumers' own contract tests use -- is held to the same contract. The list
 # lives in tests/contract_suite.txt so the Windows CI job runs the same one.
+# `just test` runs the same suite last (scripts/run-default-tests.sh).
+# ci-test-audit: covered-by test
 test-contract: build-cli
     bash scripts/run-default-tests.sh --contract-only
 
@@ -82,6 +89,7 @@ test-desktop-env:
 # permission needed) and over a capture of a fixture window (gated as above).
 # Both suites run even when the first fails (a BLOCKED capture suite must not
 # hide the OCR results); the recipe fails when either does.
+# ci-test-audit: manual-only (the TCC-gated suites need the Screen Recording grant on the signed helper bundle, which CI runners are never given)
 test-live-macos: build-cli
     @status=0; for f in tcapture_macos tocr_macos; do \
       echo "===== $f ====="; \
@@ -90,6 +98,7 @@ test-live-macos: build-cli
 
 # The real macOS helper's query filtering and temporary report transport.
 # Needs a live window server and signed helper app, but no capture grant.
+# ci-test-audit: manual-only (needs a logged-in GUI Aqua session to launch the signed helper app through LaunchServices, which the self-hosted macOS runner is not known to have)
 test-capture-reports-macos:
     nim c -r --hints:off tests/tscreen_capture_reports.nim
 
@@ -132,6 +141,8 @@ test-parity-linux *args: build-cli
     GUIASSERT_CONTRACT_BIN="$PWD/build/bin/guiassert" bash tests/parity/linux_parity.sh {{args}}
 
 # Run only the R6 human-cadence pacing tests (pure + deterministic; no TCC).
+# tests/tpacing.nim is in tests/default_suite.txt, which `just test` runs.
+# ci-test-audit: covered-by test
 test-pacing:
     nim c -r --hints:off tests/tpacing.nim
 

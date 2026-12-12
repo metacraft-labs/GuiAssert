@@ -16,15 +16,25 @@
 ## not a scenario branching on a desktop's name.
 ##
 ## MOCKS: none. Real compositors (sway; GNOME Shell with Mutter), a real
-## dbus-daemon and a real xdg-desktop-portal.
+## dbus-daemon and a real xdg-desktop-portal. The failed-start cases name
+## `false` as the shell, or a portal frontend that does not exist: a fault
+## injected through the variable the target reads, so the real start path
+## runs up to that point.
+##
+## The headless sway target is also checked to run its compositor on its own
+## session bus, started directly rather than through a bus launcher. Beyond
+## the shared suite: a start that fails leaves no process and no runtime
+## directory behind; GNOME Shell's GL drivers come from the pinned mesa,
+## never from the host's /run/opengl-driver; and the private session bus
+## activates the pinned AT-SPI bus launcher for a client that asks for it.
 ##
 ## NEGATIVE CONTROLS: a stopped target makes `windows` and pointer operations
 ## fail BY NAME (`EnvError` naming the target and operation); an unknown
 ## fact, setting or key is refused rather than answered.
 
-import std/[os, osproc, strutils, tables, unittest]
+import std/[os, osproc, strtabs, strutils, tables, tempfiles, unittest]
 import gui_assert/desktop_env
-import gui_assert/desktop_env/[gnome, helpers, sway]
+import gui_assert/desktop_env/[gnome, helpers, runtime_dir, session_bus, sway]
 
 const probeApp = "gui-assert-wm-probe"
 
@@ -161,3 +171,232 @@ for name in getEnv("GUIENV_TARGETS", "sway,gnome").split(','):
         check e.operation == "windows"
       expect EnvError:
         t.pointerMove(10, 10)
+
+# ---------------------------------------------------------------------------
+# The headless sway target's own session
+# ---------------------------------------------------------------------------
+
+proc statFields(pid: int): seq[string] =
+  ## The fields of `/proc/<pid>/stat` after the command name (proc(5)):
+  ## [0] is the state, [1] the parent pid. Empty when the process is gone.
+  try:
+    let stat = readFile("/proc/" & $pid & "/stat")
+    stat[stat.rfind(')') + 1 .. ^1].splitWhitespace
+  except IOError, OSError:
+    @[]
+
+proc environOf(pid: int): StringTableRef =
+  ## The environment `pid` was started with (`/proc/<pid>/environ`).
+  result = newStringTable(modeCaseSensitive)
+  for entry in readFile("/proc/" & $pid & "/environ").split('\0'):
+    let eq = entry.find('=')
+    if eq > 0: result[entry[0 ..< eq]] = entry[eq + 1 .. ^1]
+
+if "sway" in getEnv("GUIENV_TARGETS", "sway,gnome").split(','):
+  suite "the headless sway target's session":
+
+    test "the compositor runs on the target's own session bus, not a launcher's":
+      # The compositor must not need a bus it did not get from the target:
+      # nixpkgs' `sway` wrapper, given no DBUS_SESSION_BUS_ADDRESS, runs it
+      # under `dbus-run-session`, whose daemon reads the host's
+      # /etc/dbus-1/session.conf and fails where there is none. So the
+      # compositor is the process the target started (its parent is this
+      # process, with no launcher between), and its bus is the target's.
+      let t = newSwayTarget(640, 480)
+      t.start()
+      let sock = t.sessionEnv["SWAYSOCK"].extractFilename   # sway-ipc.<uid>.<pid>.sock
+      let pid = parseInt(sock.split('.')[2])
+      check statFields(pid).len > 1
+      check statFields(pid)[1] == $getCurrentProcessId()
+      let env = environOf(pid)
+      check env.getOrDefault("DBUS_SESSION_BUS_ADDRESS") ==
+            t.sessionEnv["DBUS_SESSION_BUS_ADDRESS"]
+      t.stop()
+      # Stopped and reaped: no process of that pid is left running.
+      let after = statFields(pid)
+      check after.len == 0 or after[0] == "Z" or
+            after[1] != $getCurrentProcessId()
+
+# ---------------------------------------------------------------------------
+# What a session leaves behind, and what it reads from the host
+# ---------------------------------------------------------------------------
+
+proc processesUsing(dir: string): seq[string] =
+  ## This user's live processes (but this one) with an argument naming a
+  ## path INSIDE `dir` (the session's bus socket, sway's config) or whose
+  ## `XDG_RUNTIME_DIR` is `dir`, as "pid: command line". A path inside, not
+  ## the directory itself: an unrelated process that merely lists /tmp
+  ## (measured: another session's `du -sx /tmp/*`) names `dir` and is no
+  ## leftover of the session.
+  for kind, path in walkDir("/proc"):
+    let name = path.extractFilename
+    if name.len == 0 or not name.allCharsInSet(Digits): continue
+    if parseInt(name) == getCurrentProcessId(): continue
+    let fields = statFields(parseInt(name))
+    if fields.len == 0 or fields[0] == "Z": continue
+    let args = readProcFile(path / "cmdline").split('\0')
+    var inside = false
+    for a in args:
+      if (dir & "/") in a: inside = true
+    if inside or environHas(readProcFile(path / "environ"),
+                            "XDG_RUNTIME_DIR=" & dir):
+      result.add name & ": " & args.join(" ")
+
+var failedStarts = 0
+proc failedStartDir(): string =
+  ## A runtime directory, not yet created, for a start meant to fail.
+  inc failedStarts
+  "/tmp/guienv-failed-start-" & $getCurrentProcessId() & "-" & $failedStarts
+
+template withEnv(name, value: string; body: untyped) =
+  let previous = getEnv(name)
+  putEnv(name, value)
+  try: body
+  finally: putEnv(name, previous)
+
+template checkFailedStartLeavesNothing(t: TargetEnvironment; dir: string) =
+  ## `t.start()` raises by name, and nothing it launched survives it: no
+  ## process names its runtime directory `dir`, and the directory is gone.
+  let target = t
+  expect EnvError:
+    target.start()
+  check not target.started
+  checkpoint processesUsing(dir).join("\n")
+  check processesUsing(dir).len == 0
+  check not dirExists(dir)
+
+let targetNames = getEnv("GUIENV_TARGETS", "sway,gnome").split(',')
+
+suite "a target whose start fails leaves nothing behind":
+
+  if "gnome" in targetNames:
+    test "GNOME: the shell exits at once":
+      # An existing file that is no GNOME Shell: the session bus is already
+      # running when the shell is found not to start.
+      let dir = failedStartDir()
+      withEnv("GUI_ASSERT_GNOME_SHELL", findExe("false")):
+        newGnomeTarget(640, 480, runtimeDir = dir).checkFailedStartLeavesNothing(dir)
+
+    test "GNOME: the portals cannot be started":
+      # The shell is up (and its bus, and what it activated) when the portal
+      # frontend is found missing.
+      let dir = failedStartDir()
+      withEnv("GUI_ASSERT_XDG_DESKTOP_PORTAL", "/nonexistent/xdg-desktop-portal"):
+        newGnomeTarget(640, 480, runtimeDir = dir).checkFailedStartLeavesNothing(dir)
+
+  if "sway" in targetNames:
+    test "sway: the portals cannot be started":
+      # sway is up, on its session bus, when the portal frontend is found
+      # missing.
+      let dir = failedStartDir()
+      withEnv("GUI_ASSERT_XDG_DESKTOP_PORTAL", "/nonexistent/xdg-desktop-portal"):
+        newSwayTarget(640, 480, runtimeDir = dir).checkFailedStartLeavesNothing(dir)
+
+if "gnome" in targetNames:
+  suite "the headless GNOME target's drivers":
+
+    test "GNOME Shell renders with the pinned mesa, never the host's driver directory":
+      # Mutter needs an EGL and a GBM driver. They must come from the
+      # packages GuiAssert pins, not from /run/opengl-driver (a NixOS host's
+      # system drivers, and on any other host nothing, so the shell cannot
+      # start there).
+      let t = newGnomeTarget(640, 480)
+      t.start()
+      let dir = t.sessionEnv["XDG_RUNTIME_DIR"]
+      var maps = ""
+      for p in processesNaming(dir):
+        # nixpkgs wraps the program, so it is told by its arguments.
+        let args = readProcFile("/proc/" & $p.pid & "/cmdline").split('\0')
+        if args.len > 1 and args[0].endsWith("gnome-shell") and "--headless" in args:
+          maps = readProcFile("/proc/" & $p.pid & "/maps", 1 shl 24)
+      t.stop()
+      check maps.len > 0
+      check "/run/opengl-driver" notin maps
+      # Mesa's EGL vendor library or its GBM backend, from the mesa that
+      # GuiAssert's shell wrapper (GUI_ASSERT_GNOME_SHELL) names. On a NixOS
+      # host /run/opengl-driver resolves into the Nix store as well, so a
+      # store path alone would not tell the pinned mesa from the host's.
+      let wrapper = readFile(getEnv("GUI_ASSERT_GNOME_SHELL"))
+      var mesa: seq[string]
+      for line in maps.splitLines:
+        let f = line.splitWhitespace
+        if f.len >= 6 and f[5].startsWith("/nix/store/") and
+            (f[5].endsWith("/libEGL_mesa.so.0.0.0") or f[5].endsWith("/gbm/dri_gbm.so")):
+          mesa.add f[5].split('/')[0 .. 3].join("/")
+      checkpoint mesa.join("\n")
+      check mesa.len > 0
+      for storeDir in mesa:
+        check (storeDir & "/") in wrapper
+
+suite "the private session bus":
+
+  test "a client's request for the AT-SPI bus activates the pinned launcher":
+    # GTK programs on the bus ask for `org.a11y.Bus`, and the bus activates
+    # what its service directories name. That must be the launcher GuiAssert
+    # pins (GUI_ASSERT_ATSPI_BUS_LAUNCHER), with its accessibility bus in the
+    # session's runtime directory: the toolkit's own at-spi2-core launcher
+    # runs a dbus-broker / dbus-daemon from a NixOS host's system path, and
+    # answers `GetAddress` with an error elsewhere.
+    let launcher = getEnv("GUI_ASSERT_ATSPI_BUS_LAUNCHER")
+    check fileExists(launcher)
+    let dir = createTempDir("guienv-", "", "/tmp")
+    var env = newStringTable(modeCaseSensitive)
+    env["XDG_RUNTIME_DIR"] = dir
+    var bus = startSessionBus(dir, "test", env, withPortals = false)
+    try:
+      # Auto-started by the call, as a toolkit's request is.
+      let (address, code) = bus.call(@["gdbus", "call", "--session", "-d", "org.a11y.Bus",
+        "-o", "/org/a11y/bus", "-m", "org.a11y.Bus.GetAddress"])
+      checkpoint address
+      check code == 0
+      check ("unix:path=" & dir & "/") in address
+      let (owner, ocode) = bus.call(@["gdbus", "call", "--session", "-d",
+        "org.freedesktop.DBus", "-o", "/org/freedesktop/DBus", "-m",
+        "org.freedesktop.DBus.GetConnectionUnixProcessID", "org.a11y.Bus"])
+      check ocode == 0
+      let pid = owner.multiReplace(("(uint32 ", ""), (",)", "")).strip
+      # The launcher's package (nixpkgs wraps the program in a script).
+      let exe = expandSymlink("/proc/" & pid & "/exe")
+      checkpoint exe
+      check exe.startsWith(launcher.parentDir.parentDir & "/")
+    finally:
+      bus.stop()
+      removeRuntimeTree(dir)
+    check processesUsing(dir).len == 0
+
+if "sway" in targetNames:
+  suite "the private session's portals":
+
+    test "the portal frontend starts only once its GTK backend is on the bus":
+      # A frontend that starts before its backend has taken its bus name
+      # asks the bus to start the backend itself. The bus activates the
+      # package's service file with the environment the bus daemon was
+      # started with (the caller's, not the session's display), that copy
+      # cannot open a display and exits, and the frontend then exports no
+      # Settings at all ("No such interface org.freedesktop.portal.Settings").
+      # On a loaded host the backend can take seconds to start. Here the
+      # pinned backend is started 3 s late, by a wrapper kept beside its
+      # portal definitions, and the caller's WAYLAND_DISPLAY names no display
+      # in the session, as for the first session a process starts.
+      let real = getEnv("GUI_ASSERT_XDG_DESKTOP_PORTAL_GTK")
+      check fileExists(real)
+      let fake = createTempDir("guienv-slow-gtk-", "", "/tmp")
+      createDir(fake / "libexec")
+      createSymlink(real.parentDir.parentDir / "share", fake / "share")
+      let slow = fake / "libexec" / real.extractFilename
+      writeFile(slow, "#!/bin/sh\nsleep 3\nexec " & quoteShell(real) & " \"$@\"\n")
+      setFilePermissions(slow, {fpUserRead, fpUserWrite, fpUserExec})
+      let t = newSwayTarget(640, 480)
+      try:
+        withEnv("GUI_ASSERT_XDG_DESKTOP_PORTAL_GTK", slow):
+          withEnv("WAYLAND_DISPLAY", "no-such-display"):
+            t.start()
+        # `start` returns once the settings portal answers a read.
+        check t.started
+      except EnvError as e:
+        checkpoint e.msg
+        check false
+      finally:
+        t.stop()
+        removeFile(fake / "share")
+        removeDir(fake)

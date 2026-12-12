@@ -95,6 +95,10 @@ proc eval*(t: GnomeTarget; js: string): JsonNode =
   ## Evaluate `js` (an expression) inside GNOME Shell and return its value.
   ## The result is written by the shell to a file as JSON rather than parsed
   ## out of `Eval`'s reply, whose string quoting is GVariant's.
+  # `start` evaluates before it marks the target started, so the test is for
+  # the session `start` gives the target (its bus), not for `started`.
+  if t.bus.env.isNil:
+    raise t.envError("eval", "the target is not started")
   inc t.evalSeq
   let outPath = t.runtimeDir / ("eval-" & $t.evalSeq & ".json")
   let wrapped = "(function(){ const GLib = imports.gi.GLib; " &
@@ -146,6 +150,9 @@ proc startAttached(t: GnomeTarget) =
   t.height = size[1].getInt
   t.createDevices()
 
+proc startHeadless(t: GnomeTarget; shellExe, schemaDirs: string)
+proc teardownHeadless(t: GnomeTarget)
+
 method start*(t: GnomeTarget) =
   if t.started: return
   if t.attached:
@@ -159,6 +166,19 @@ method start*(t: GnomeTarget) =
     createDir(t.runtimeDir)
   else:
     t.runtimeDir = createTempDir("guienv-", "", "/tmp")
+  # A caller whose `start` raised has no started target and need not call
+  # `stop`, so a failed start leaves nothing behind: whatever it launched
+  # (the session bus, the shell, the portals) is ended and the runtime
+  # directory removed, exactly as `stop` does, before the error propagates.
+  try:
+    t.startHeadless(shellExe, schemaDirs)
+  except CatchableError:
+    t.teardownHeadless()
+    raise
+
+proc startHeadless(t: GnomeTarget; shellExe, schemaDirs: string) =
+  ## The headless session, in `t.runtimeDir`. On a raise, whatever was
+  ## started so far is still recorded in `t`, for `teardownHeadless`.
   setFilePermissions(t.runtimeDir, {fpUserRead, fpUserWrite, fpUserExec})
   t.sessionEnv["XDG_RUNTIME_DIR"] = t.runtimeDir
   t.sessionEnv["XDG_SESSION_TYPE"] = "wayland"
@@ -251,13 +271,22 @@ method stop*(t: GnomeTarget) =
       try: removeDir(t.runtimeDir)
       except OSError: discard
     return
-  t.bus.stop()
+  t.teardownHeadless()
+
+proc teardownHeadless(t: GnomeTarget) =
+  ## End the headless session's bus, portals and shell, and remove its
+  ## runtime directory. Safe on a partly started session (a failed `start`)
+  ## and never raises.
+  try: t.bus.stop()
+  except CatchableError: discard
   if t.shell != nil:
-    if t.shell.running:
-      t.shell.terminate()
-      discard t.shell.waitForExit(5000)
-      if t.shell.running: t.shell.kill()
-    t.shell.close()
+    try:
+      if t.shell.running:
+        t.shell.terminate()
+        discard t.shell.waitForExit(5000)
+        if t.shell.running: t.shell.kill()
+      t.shell.close()
+    except CatchableError: discard
     t.shell = nil
   if t.runtimeDir.len > 0:
     removeRuntimeTree(t.runtimeDir, endProcesses = t.endClients)
@@ -296,6 +325,7 @@ proc metaWindow(w: EnvWindow): string =
     $w.pid & " && (m.get_wm_class() || '') === " & escapeJson(w.appId) & ")"
 
 proc onWindow(t: GnomeTarget; w: EnvWindow; operation, action: string) =
+  t.requireStarted(operation)
   let done = t.eval("(() => { const m = " & metaWindow(w) &
     "; if (!m) return false; " & action & "; return true; })()")
   if not done.getBool:
@@ -456,6 +486,7 @@ proc restoreSettings(t: GnomeTarget) =
   t.changedSettings.setLen 0
 
 method configure*(t: GnomeTarget; setting, value: string) =
+  t.requireStarted("configure " & setting)
   let key = t.settingKey(setting)
   t.guardConfigure(setting)
   if t.attached:

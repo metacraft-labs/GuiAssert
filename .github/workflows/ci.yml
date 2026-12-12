@@ -1,12 +1,22 @@
 # GuiAssert CI.
 #
-# Every step runs a `just` recipe (or, on Windows, the PowerShell script that
-# runs the same test list), so anything CI does a developer reproduces with
-# one command:
+# Every step runs a `just` recipe or `nimble test` (or, on Windows, the
+# PowerShell script that runs the same test list), so anything CI does a
+# developer reproduces with one command:
 #
 #   nix develop --command just lint
 #   nix develop --command just test        # default suite, then the contract suite
+#   nix develop --command nimble test      # the `nimble test` unit population
 #   nix develop --command just test-core   # core unit + purity checks
+#
+# and, on the two Linux legs (the `linux-live` job), the live and parity
+# suites, each against display servers it starts for itself (a private Xvfb,
+# headless sway, headless GNOME Shell), never a host display:
+#
+#   nix develop --command just test-live-tesseract
+#   nix develop --command just test-desktop-env
+#   nix develop --command just test-live-linux
+#   nix develop --command just test-parity-linux
 #
 # Triggers. Only pushes to, and pull requests into, `dev` and `stable`. No
 # workflow runs on `agents` or `agents-to-dev-*`: that branch is gated
@@ -30,6 +40,16 @@
 #
 # No macOS TCC permission is granted to CI runners; the default suites
 # contain no TCC-gated test (Planned-Work/Desktop-Substrate.md §9.4).
+#
+# Coverage. Every Justfile test recipe and every file of the `nimble test`
+# population runs in a step below, or is listed here as manual-only with the
+# reason CI cannot run it. `just test` checks this (tests/test_ci_coverage.sh),
+# so a new recipe or suite file fails it until CI runs it or it is listed.
+# Recipes whose files CI already runs inside another step (`test-contract`,
+# `test-pacing`, `test-dev-shell-ffmpeg` within `just test`) need no step.
+#
+#   manual-only: test-live-macos: the TCC-gated macOS live suites (-d:tccLive) need the Screen Recording grant on the signed helper bundle, which CI runners are never given (Planned-Work/Desktop-Substrate.md §9.4); live macOS evidence is recorded from a host with the grants.
+#   manual-only: test-capture-reports-macos: macOS only; it launches the signed helper app through LaunchServices and queries a live window server, so it needs a logged-in GUI (Aqua) session, which the self-hosted macOS runner, a background service, is not known to have. Move it into the macOS leg once that runner is shown to run a GUI session.
 
 name: CI
 
@@ -84,6 +104,16 @@ jobs:
           mkdir -p test-logs
           nix develop --command just test 2>&1 | tee test-logs/test.log
 
+      # The package task's population (tests/nimble_suite.txt): nine of its
+      # files (the vision, OCR and layout suites) are in no other suite. Runs
+      # even when `just test` failed, so one red step does not hide the other.
+      - name: Test (nimble)
+        if: success() || failure()
+        shell: bash
+        run: |
+          mkdir -p test-logs
+          nix develop --command nimble test 2>&1 | tee test-logs/test-nimble.log
+
       - name: Test core
         shell: bash
         run: |
@@ -123,6 +153,74 @@ jobs:
                 s3 cp --recursive test-logs/ \
                 "s3://${MCL_S3_ARTIFACTS_BUCKET:-ci-artifacts}/$S3_OBJECT_PREFIX/" \
             || echo "::warning title=S3 artifact mirror::upload failed (non-blocking)"
+
+  # The Linux live suites (Planned-Work/Desktop-Substrate.md §9.1, "backend
+  # live"). Each starts its own display servers (a private Xvfb, a headless
+  # sway with PipeWire and the wlroots portal, a headless GNOME Shell) and
+  # its own buses from the tools the dev shell pins; none reads a host
+  # display, so the runners need no desktop session. They do need what an
+  # ordinary systemd host has: the system D-Bus (GNOME Shell connects to it
+  # at start-up and exits without it), IPv6 in the kernel (the VNC tests read
+  # /proc/net/tcp6), and /dev/uinput present but not writable by the
+  # runner's user (the linux-uinput refusal test). A server that cannot
+  # start fails its tests with a `BLOCKED:` line, never skips. A job of its
+  # own because the suites take minutes each; every step runs even when an
+  # earlier one failed, so one red suite does not hide the others.
+  linux-live:
+    name: Linux live (${{ join(matrix.runner, '-') }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - [self-hosted, linux, x64]
+          - [self-hosted, linux, arm64]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+
+      # tesseract over invented images through the real `guiassert`; no display.
+      - name: Test live tesseract
+        shell: bash
+        run: |
+          mkdir -p test-logs
+          nix develop --command just test-live-tesseract 2>&1 | tee test-logs/test-live-tesseract.log
+
+      # The desktop-environment targets against a private headless sway.
+      - name: Test desktop env
+        if: success() || failure()
+        shell: bash
+        run: |
+          mkdir -p test-logs
+          nix develop --command just test-desktop-env 2>&1 | tee test-logs/test-desktop-env.log
+
+      # Capture, OCR, accessibility tree, input and sessions (GS5-GS10).
+      - name: Test live Linux
+        if: success() || failure()
+        shell: bash
+        run: |
+          mkdir -p test-logs
+          nix develop --command just test-live-linux 2>&1 | tee test-logs/test-live-linux.log
+
+      # The parity evidence (GS13): the consumer's Linux scenarios through the
+      # real `guiassert` in private linux-sway and linux-xvfb sessions.
+      - name: Test parity Linux
+        if: success() || failure()
+        shell: bash
+        run: |
+          mkdir -p test-logs
+          nix develop --command just test-parity-linux 2>&1 | tee test-logs/test-parity-linux.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-live-${{ join(matrix.runner, '-') }}
+          path: test-logs/
+          if-no-files-found: ignore
+          retention-days: 1
 
   windows:
     name: Windows core and contract (${{ join(matrix.runner, '-') }})

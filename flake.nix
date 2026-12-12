@@ -51,6 +51,52 @@
               flag
           ) old.mesonFlags;
         });
+      # x11vnc whose `-unixsock` listener accepts every viewer (GS17,
+      # `--vnc-socket`; spec §6.5). x11vnc 0.9.17, and LibVNC/x11vnc master as
+      # of 2026-12-11, call accept(2) in `accept_unix` (src/inet.c) with an
+      # UNINITIALIZED `addrlen`. accept(2) reads `addrlen` as the size of the
+      # address buffer on entry
+      # (https://man7.org/linux/man-pages/man2/accept.2.html), and Linux
+      # takes the connection off the listen queue before it checks that size
+      # (`do_accept` -> `move_addr_to_user`, net/socket.c): when the stack
+      # holds a negative value there, accept fails with EINVAL and the
+      # connection it dequeued is closed. The viewer reads end-of-stream
+      # before the RFB banner, and x11vnc logs `accept_unix: accept: Invalid
+      # argument`. The stack value depends on what x11vnc ran just before, so
+      # a loaded host drops some reconnecting viewers and an idle one almost
+      # none (measured 2026-12-11 on a loaded host). The fix gives
+      # `addrlen` the buffer's size; `--replace-fail` fails the build once
+      # upstream changes the line, so the override is revisited then.
+      x11vncFor =
+        pkgs:
+        pkgs.x11vnc.overrideAttrs (old: {
+          postPatch = (old.postPatch or "") + ''
+            substituteInPlace src/inet.c --replace-fail \
+              'socklen_t fromlen;' \
+              'socklen_t fromlen = sizeof(struct sockaddr_un);'
+          '';
+        });
+      # GNOME Shell with its GL drivers from the pinned mesa (the headless
+      # GNOME target). Mutter renders through EGL and GBM, and nixpkgs' libglvnd
+      # and libgbm look for their vendor files and backends only under
+      # /run/opengl-driver, which a NixOS host provisions and no other host
+      # has: there the shell finds no driver and exits ("Unable to initialize
+      # the Clutter backend: no available drivers found"). The loaders'
+      # environment variables name the pinned mesa instead, as nixGL-style
+      # wrappers do, so the shell never reads the host's driver directory.
+      # Only the shell gets them; the applications under test keep their own.
+      # Variables: libglvnd's EGL vendor selection
+      # (https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/master/src/EGL/icd_enumeration.md),
+      # mesa's GBM backend and DRI driver search paths
+      # (https://docs.mesa3d.org/envvars.html).
+      gnomeShellFor =
+        pkgs:
+        pkgs.writeShellScript "gnome-shell" ''
+          export __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
+          export GBM_BACKENDS_PATH=${pkgs.mesa}/lib/gbm
+          export LIBGL_DRIVERS_PATH=${pkgs.mesa}/lib/dri
+          exec ${pkgs.gnome-shell}/bin/gnome-shell "$@"
+        '';
     in
     {
       # The `guiassert` program, built twice from one main (spec §3.4, §9.2):
@@ -127,7 +173,7 @@
             xorg.xvfb
             openbox
             wayvnc
-            x11vnc
+            (x11vncFor pkgs)
           ];
           linuxHelpers = [
             "x11_probe"
@@ -743,7 +789,7 @@
             # (linux-xvfb).
             openbox
             wayvnc
-            x11vnc
+            (x11vncFor pkgs)
           ];
         in
         {
@@ -819,7 +865,8 @@
               export GUI_ASSERT_XDG_DESKTOP_PORTAL="${pkgs.xdg-desktop-portal}/libexec/xdg-desktop-portal"
               export GUI_ASSERT_XDG_DESKTOP_PORTAL_GTK="${pkgs.xdg-desktop-portal-gtk}/libexec/xdg-desktop-portal-gtk"
               export GUI_ASSERT_GSETTINGS_SCHEMAS="${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}/glib-2.0/schemas"
-              export GUI_ASSERT_GNOME_SHELL="${pkgs.gnome-shell}/bin/gnome-shell"
+              # GNOME Shell with its GL drivers from the pinned mesa (`gnomeShellFor`).
+              export GUI_ASSERT_GNOME_SHELL="${gnomeShellFor pkgs}"
               export GUI_ASSERT_XDG_DESKTOP_PORTAL_GNOME="${pkgs.xdg-desktop-portal-gnome}/libexec/xdg-desktop-portal-gnome"
               # The AT-SPI bus launcher (GS7), running the pinned dbus-daemon
               # (`atspiLauncherFor`): a Linux tree live test starts the

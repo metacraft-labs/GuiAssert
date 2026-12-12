@@ -149,13 +149,14 @@ proc outputLocal*(r: Rect, d: Display): Rect =
   rect(c.x - d.bounds.x, c.y - d.bounds.y, c.width, c.height)
 
 proc screencopyRecordArgs*(helper, output: string, local: Option[Rect], fps: float,
-                           report: string): seq[string] =
+                           report: string, cursor = true): seq[string] =
   ## The `wlr_screencopy record` command line up to its `--` (the encoder
-  ## follows).
+  ## follows). Without `cursor` the compositor leaves the pointer out.
   result = @[helper, "record", "--output", output]
   if local.isSome:
     let r = local.get
     result.add @["--region", $r.x & "," & $r.y & "," & $r.width & "," & $r.height]
+  if not cursor: result.add "--no-cursor"
   result.add @["--fps", fpsText(fps), "--report", report, "--"]
 
 # ---------------------------------------------------------------------------
@@ -280,7 +281,8 @@ proc record(cfg: LinuxCaptureConfig, req: RecordRequest): Recording =
       let tmp = outputTemp(linuxWlrName, outPath, id, ".mp4")
       let status = controlDir / "status"
       RecorderLaunch(
-        argv: screencopyRecordArgs(helper, t.output, t.local, req.fps, status) &
+        argv: screencopyRecordArgs(helper, t.output, t.local, req.fps, status,
+                                   cursor = not req.noCursor) &
           rawRgbEncoder(ffmpeg, "%W%", "%H%", req.fps, tmp),
         tmpPath: tmp, statusPath: status, startedStates: @["recording"],
         # The frame size is the first copy's (read from the status file).

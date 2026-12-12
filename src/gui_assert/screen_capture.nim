@@ -119,6 +119,7 @@
 ## raises `StillCaptureUnavailable` elsewhere, never a silent no-op.
 
 import std/[algorithm, os, osproc, streams, strutils, tempfiles, times]
+import std/sha1
 
 import ./swift_helper
 import ./core/geometry
@@ -591,6 +592,33 @@ proc detectSigningIdentity*(): string =
     if buckets[t].len > 0: return buckets[t]
   return "-"
 
+proc adHocSigningRefused*(app: string): bool =
+  ## True when this host has no signing identity and the caller did not ask
+  ## for an ad-hoc bundle. An ad-hoc signature keys the privacy grant on the
+  ## code bytes, so the next rebuild silently revokes it; a bundle is built
+  ## that way only when `GUIASSERT_CAPTURE_SIGN_IDENTITY=-` says so.
+  detectSigningIdentity() == "-" and getEnv("GUIASSERT_CAPTURE_SIGN_IDENTITY") != "-"
+
+proc adHocRefusalMessage*(app: string): string =
+  ## Why a bundle was not built ad-hoc, and the two ways on.
+  "refusing to build " & app & " ad-hoc: this host lists no code-signing " &
+    "identity (`security find-identity -v -p codesigning`), and an ad-hoc " &
+    "signature ties the macOS privacy grant to the code bytes, so every " &
+    "rebuild would revoke it without a word. Install an Apple Development " &
+    "identity (a free Apple ID provides one), or set " &
+    "GUIASSERT_CAPTURE_SIGN_IDENTITY=- to accept re-granting after each rebuild."
+
+proc codesignFailureRemedy*(output: string): string =
+  ## The remedy for a `codesign` failure whose cause is recognisable.
+  ## `errSecInternalComponent` is the signing key in a LOCKED keychain: an SSH
+  ## session's login keychain is locked even when the identity is listed.
+  if "errSecInternalComponent" in output:
+    "\nThe signing key is in a locked keychain (the login keychain is locked " &
+      "in an SSH session). Sign at the Mac's console, or run " &
+      "`security unlock-keychain ~/Library/Keychains/login.keychain-db` in " &
+      "this session first. Nothing was built ad-hoc instead."
+  else: ""
+
 proc designatedRequirement*(appPath: string): string =
   ## `codesign -d -r-` for `appPath`, reduced to the requirement expression
   ## (the `designated => ` prefix stripped). "" when it cannot be read.
@@ -612,84 +640,135 @@ proc satisfiesRequirement*(appPath, requirement: string): bool =
                          @["--verify", "-R=" & requirement, appPath], 60_000)
   return code == 0
 
-proc ensureCaptureApp*(force = false): string =
-  ## Build, sign and return the path of `GuiAssertCapture.app`, rebuilding only
-  ## when the compiled helper is newer than the bundled executable (or `force`).
+type
+  BundleInstallError* = object of CatchableError
+    ## A helper bundle could not be built or signed. The installed bundle, if
+    ## any, is left exactly as it was.
+
+proc helperDigest*(path: string): string =
+  ## The helper binary's content digest: what decides whether a bundle is
+  ## out of date. A modification time cannot: a helper recompiled from the
+  ## same source (another cache directory, another shell) is newer and
+  ## identical, and rebuilding the bundle for it would need a fresh signature.
+  if not fileExists(path): return ""
+  $secureHashFile(path)
+
+proc bundleNeedsBuild*(force, exeExists: bool; plistOnDisk, plistWanted,
+                       recordedDigest, currentDigest: string): bool =
+  ## Pure: whether a helper bundle has to be rebuilt.
+  force or not exeExists or plistOnDisk != plistWanted or
+    recordedDigest.len == 0 or recordedDigest != currentDigest
+
+proc installSignedBundle*(app, helper, exeName, plistText, bundleId,
+                          reqFile, digestFile, grantText: string;
+                          force = false): string =
+  ## Build, sign and install a helper bundle at `app`, for both of
+  ## GuiAssert's bundles (capture and input).
   ##
-  ## Signing arrangement and its consequence for the grant are documented in
-  ## this module's header. After every re-sign this proc **verifies** that the
-  ## bundle still satisfies the designated requirement recorded beside it on
-  ## the first build, and raises if it does not — because that, and only that,
-  ## is the condition under which the user's one-time approval stops applying.
+  ## **THE INSTALLED BUNDLE IS NEVER MODIFIED IN PLACE.** The bundle is
+  ## assembled and signed in a staging copy beside it, its designated
+  ## requirement is checked there, and only a bundle that passed all of that
+  ## replaces the installed one. A build that fails at any step — no identity,
+  ## a locked keychain, a different requirement — leaves the installed bundle,
+  ## and the macOS grant it holds, exactly as they were. (Assembled in place, a
+  ## failed signature used to leave the installed bundle carrying an unsigned
+  ## executable, which had lost its grant.)
+  ##
+  ## Rebuilt only when the helper's CONTENT differs from the one installed
+  ## (`helperDigest`, recorded in `digestFile`), the Info.plist differs, or
+  ## `force`.
+  let exe = app / "Contents" / "MacOS" / exeName
+  let plist = app / "Contents" / "Info.plist"
+  let current = helperDigest(helper)
+  let recorded = (if fileExists(digestFile): readFile(digestFile).strip() else: "")
+  let onDisk = (if fileExists(plist): readFile(plist) else: "")
+  if not bundleNeedsBuild(force, fileExists(exe), onDisk, plistText,
+                          recorded, current):
+    return app
+  if adHocSigningRefused(app):
+    raise newException(BundleInstallError, adHocRefusalMessage(app))
+  let staging = app & ".staging"
+  removeDir(staging)
+  try:
+    createDir(staging / "Contents" / "MacOS")
+    writeFile(staging / "Contents" / "Info.plist", plistText)
+    copyFile(helper, staging / "Contents" / "MacOS" / exeName)
+    setFilePermissions(staging / "Contents" / "MacOS" / exeName,
+                       {fpUserExec, fpUserRead, fpUserWrite, fpGroupExec,
+                        fpGroupRead, fpOthersExec, fpOthersRead})
+  except OSError, IOError:
+    removeDir(staging)
+    raise newException(BundleInstallError,
+      "cannot assemble " & staging & ": " & getCurrentExceptionMsg())
+  let identity = detectSigningIdentity()
+  let signArgs =
+    if identity == "-":
+      @["--force", "--sign", identity, "--identifier", bundleId, staging]
+    else:
+      # No --timestamp: a timestamp needs network reachability, and nothing
+      # about the TCC requirement depends on one.
+      @["--force", "--sign", identity, "--identifier", bundleId,
+        "--timestamp=none", "--options", "runtime", staging]
+  let (sc, so) = runCmd("/usr/bin/codesign", signArgs, 180_000)
+  if sc != 0:
+    removeDir(staging)
+    raise newException(BundleInstallError,
+      "codesign failed for " & staging & " with identity '" & identity &
+      "' (" & $sc & "):\n" & so & codesignFailureRemedy(so) &
+      "\nThe installed " & app & " was not touched.")
+  let dr = designatedRequirement(staging)
+  if dr.len == 0:
+    removeDir(staging)
+    raise newException(BundleInstallError,
+      "could not read the designated requirement of " & staging &
+      " after signing; refusing to pretend the grant is durable. The " &
+      "installed " & app & " was not touched.")
+  if fileExists(reqFile):
+    let wanted = readFile(reqFile).strip()
+    if not satisfiesRequirement(staging, wanted):
+      removeDir(staging)
+      raise newException(BundleInstallError,
+        "the rebuilt bundle no longer satisfies the designated requirement " &
+        "recorded at " & reqFile & ":\n  " & wanted &
+        "\nIts requirement is:\n  " & dr &
+        "\nA macOS grant given to the installed bundle would not apply to " &
+        "it, so the installed " & app & " was not touched. This happens " &
+        "when the bundle is signed ad-hoc (`cdhash`-keyed) or with a " &
+        "different identity. Install a signing identity, or set " &
+        "GUIASSERT_CAPTURE_SIGN_IDENTITY, then delete " & reqFile &
+        " and re-grant once.\n\n" & grantText)
+  # The swap: the only step that touches the installed bundle.
+  let previous = app & ".previous"
+  removeDir(previous)
+  if dirExists(app): moveDir(app, previous)
+  moveDir(staging, app)
+  removeDir(previous)
+  if not fileExists(reqFile): writeFile(reqFile, dr & "\n")
+  writeFile(digestFile, current & "\n")
+  app
+
+proc ensureCaptureApp*(force = false): string =
+  ## Build, sign and return the path of `GuiAssertCapture.app`
+  ## (`installSignedBundle`: built and signed in a staging copy, installed
+  ## only after a successful signature, rebuilt only when the helper's
+  ## content changed). Signing arrangement and its consequence for the grant
+  ## are documented in this module's header.
   requireMacos("GuiAssert still capture")
   let envApp = getEnv("GUIASSERT_CAPTURE_APP")
   if envApp.len > 0:
     if dirExists(envApp): return envApp
     raise newException(StillCaptureUnavailable,
       "GUIASSERT_CAPTURE_APP points at " & envApp & " but no bundle is there.")
-
   let helper = resolveCaptureHelper()
   let app = captureAppPath()
-  let macosDir = app / "Contents" / "MacOS"
-  let exe = macosDir / "guiassert-capture"
-  let plist = app / "Contents" / "Info.plist"
-  let reqFile = app.parentDir / (defaultCaptureAppName & ".designated-requirement")
-  let bundleId = captureBundleId()
-
-  var needBuild = force or not fileExists(exe) or not fileExists(plist)
-  if not needBuild:
-    try:
-      if getLastModificationTime(helper) > getLastModificationTime(exe):
-        needBuild = true
-    except OSError:
-      needBuild = true
-    if not needBuild and readFile(plist) != captureInfoPlist(bundleId):
-      needBuild = true
-
-  if needBuild:
-    try:
-      createDir(macosDir)
-    except OSError as e:
-      raise newException(StillCaptureUnavailable,
-        "cannot create " & macosDir & ": " & e.msg)
-    writeFile(plist, captureInfoPlist(bundleId))
-    copyFile(helper, exe)
-    setFilePermissions(exe, {fpUserExec, fpUserRead, fpUserWrite,
-                             fpGroupExec, fpGroupRead,
-                             fpOthersExec, fpOthersRead})
-    let identity = detectSigningIdentity()
-    var signArgs = @["--force", "--sign", identity,
-                     "--identifier", bundleId, app]
-    if identity != "-":
-      # No --timestamp: a timestamp needs network reachability, and nothing
-      # about the TCC requirement depends on one.
-      signArgs = @["--force", "--sign", identity, "--identifier", bundleId,
-                   "--timestamp=none", "--options", "runtime", app]
-    let (sc, so) = runCmd("/usr/bin/codesign", signArgs, 180_000)
-    if sc != 0:
-      raise newException(StillCaptureUnavailable,
-        "codesign failed for " & app & " with identity '" & identity &
-        "' (" & $sc & "):\n" & so)
-    let dr = designatedRequirement(app)
-    if dr.len == 0:
-      raise newException(StillCaptureUnavailable,
-        "could not read the designated requirement of " & app &
-        " after signing; refusing to pretend the grant is durable.")
-    if not fileExists(reqFile):
-      writeFile(reqFile, dr & "\n")
-    else:
-      let recorded = readFile(reqFile).strip()
-      if not satisfiesRequirement(app, recorded):
-        raise newException(StillCaptureUnavailable,
-          "the rebuilt " & defaultCaptureAppName & " no longer satisfies the " &
-          "designated requirement recorded at " & reqFile & ":\n  " & recorded &
-          "\nIts current requirement is:\n  " & dr &
-          "\nAny macOS Screen Recording grant given to the previous build no " &
-          "longer applies. This happens when the bundle is signed ad-hoc " &
-          "(`cdhash`-keyed) or with a different identity. Install a signing " &
-          "identity, or set GUIASSERT_CAPTURE_SIGN_IDENTITY, then delete " &
-          reqFile & " and re-grant once.\n\n" & grantInstructions(app))
-  return app
+  try:
+    installSignedBundle(app, helper, "guiassert-capture",
+      captureInfoPlist(captureBundleId()), captureBundleId(),
+      app.parentDir / (defaultCaptureAppName & ".designated-requirement"),
+      app.parentDir / (defaultCaptureAppName & ".helper-sha1"),
+      grantInstructions(app), force)
+  except BundleInstallError as e:
+    raise newException(StillCaptureUnavailable, e.msg)
 
 # --- running the helper ----------------------------------------------------
 

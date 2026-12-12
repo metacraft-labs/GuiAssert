@@ -421,6 +421,15 @@ There are two endpoints, and a session has at most one:
   that the server process holds the listening socket bound to that path
   (/proc/net/unix), holds no listening TCP socket, and greets with an RFB
   banner there; otherwise the start fails (exit 5 / `session-failed`).
+  _Measured 2026-12-11 (GS17):_ x11vnc 0.9.17's `-unixsock` listener
+  dropped some connections before the banner, more often on a loaded host:
+  it passes accept(2) an uninitialized `addrlen`, and when that value is
+  negative Linux dequeues the connection, fails with EINVAL and closes it
+  (`accept_unix: accept: Invalid argument` in x11vnc's log). A viewer that
+  reconnected was refused. The flake builds x11vnc with `addrlen`
+  initialized (`x11vncFor` in `flake.nix`), and the packaged program and
+  the dev shell run that build. An unpatched x11vnc found elsewhere on the
+  `PATH` still has the defect.
 
 `--vnc` with `--vnc-socket` is exit 2 / `conflicting-arguments`. Both need
 the feature `session-vnc`: `linux-gnome` and the fixture offer neither (exit
@@ -810,8 +819,8 @@ most once) sets a variable for the launched process over `Session.env`
 | Verb           | Arguments                                                                                                                                            | `data`                                                                      |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | `screenshot`   | `--out <path.png> [--display <id> \| --window <id> \| --region x,y,w,h] [--own-pixels] [--no-cursor] [--secret-stdin]` (`--secret-stdin` 1.1, below) | `{"image": ImageRef}`                                                       |
-| `record`       | `--out <path.mp4> --duration-ms N [--display\|--window\|--region] [--fps F]` (blocking)                                                              | `{"recording": Recording}`; serve streams `progress`                        |
-| `record-start` | `--out <path.mp4> [--display\|--window\|--region] [--fps F]`                                                                                         | `{"recording": Recording}` (state `recording`)                              |
+| `record`       | `--out <path.mp4> --duration-ms N [--display\|--window\|--region] [--fps F] [--no-cursor]` (blocking)                                                | `{"recording": Recording}`; serve streams `progress`                        |
+| `record-start` | `--out <path.mp4> [--display\|--window\|--region] [--fps F] [--no-cursor]`                                                                           | `{"recording": Recording}` (state `recording`)                              |
 | `record-stop`  | `<recording-id>`                                                                                                                                     | `{"recording": Recording}` (state `stopped`, `durationMs` and `frames` set) |
 | `recordings`   | —                                                                                                                                                    | `{"recordings": [Recording]}`                                               |
 
@@ -885,15 +894,15 @@ never depends on a race between the two clocks.
 
 **Input**
 
-| Verb      | Arguments                                                                                                                                                                                                                                                                    | `data`                                                                                      |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `move`    | `--to x,y`                                                                                                                                                                                                                                                                   | `{"input": InputReport}`                                                                    |
-| `click`   | `--at x,y [--button left\|right\|middle] [--count N] [--modifiers cmd,shift,…]`                                                                                                                                                                                              | `{"input": InputReport}`                                                                    |
-| `drag`    | `--from x,y --to x,y [--path x,y;x,y;…] [--button b] [--steps N] [--duration-ms N] [--modifiers cmd,shift,…]`                                                                                                                                                                | `{"input": InputReport}` (`path` set; `keys` set when modifiers were held)                  |
+| Verb      | Arguments                                                                                                                                                                                                                                                                                                                                                                                             | `data`                                                                                      |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `move`    | `--to x,y`                                                                                                                                                                                                                                                                                                                                                                                            | `{"input": InputReport}`                                                                    |
+| `click`   | `--at x,y [--button left\|right\|middle] [--count N] [--modifiers cmd,shift,…]`                                                                                                                                                                                                                                                                                                                       | `{"input": InputReport}`                                                                    |
+| `drag`    | `--from x,y --to x,y [--path x,y;x,y;…] [--button b] [--steps N] [--duration-ms N] [--modifiers cmd,shift,…]`                                                                                                                                                                                                                                                                                         | `{"input": InputReport}` (`path` set; `keys` set when modifiers were held)                  |
 | `gesture` | `--steps "<step>; <step>; …"`, each step `move x,y`, `press x,y [button]`, `release x,y [button]`, `key-down <combo or modifier>`, `key-up <combo or modifier>`, `wait <ms>` or `scroll x,y <dx> <dy> [line\|pixel]` (the wheel, as the `scroll` verb turns it, with the keys held so far: Shift+wheel); delivered as one script, and whatever the steps leave held is released when the gesture ends | `{"input": InputReport}` (`path` set: the points the gesture pressed, released or moved to) |
-| `scroll`  | `--at x,y --dx N --dy N [--unit line\|pixel]`                                                                                                                                                                                                                                | `{"input": InputReport}`                                                                    |
-| `type`    | `(<text> \| --text-file <path> \| --stdin)` `[--interval-ms N]`                                                                                                                                                                                                              | `{"input": InputReport}` (`length` set, text not echoed)                                    |
-| `key`     | `<combo>` e.g. `cmd+s`, `ctrl+shift+Tab`, `Return` (names from the key table above; unknown names are `bad-args`)                                                                                                                                                            | `{"input": InputReport}` (`keys` normalized)                                                |
+| `scroll`  | `--at x,y --dx N --dy N [--unit line\|pixel]`                                                                                                                                                                                                                                                                                                                                                         | `{"input": InputReport}`                                                                    |
+| `type`    | `(<text> \| --text-file <path> \| --stdin)` `[--interval-ms N]`                                                                                                                                                                                                                                                                                                                                       | `{"input": InputReport}` (`length` set, text not echoed)                                    |
+| `key`     | `<combo>` e.g. `cmd+s`, `ctrl+shift+Tab`, `Return` (names from the key table above; unknown names are `bad-args`)                                                                                                                                                                                                                                                                                     | `{"input": InputReport}` (`keys` normalized)                                                |
 
 **Secrets off `argv`.** On the one-shot CLI, `argv` is visible to other local
 users through the process table, and `--text-file` puts the text on disk.
@@ -1271,6 +1280,15 @@ measured on it (GS11); the workflow says so in a comment. No workflow runs on th
 `agents` branch; `agents` is gated locally by `just test` and
 `just test-contract`, and full CI runs on the promotion pull request into `dev`.
 Details are in GS1.
+
+Every Nix leg runs both original entrypoints, `just test` and `nimble test`.
+The two Linux legs also run the Linux live suites (`just test-live-tesseract`,
+`just test-desktop-env`, `just test-live-linux`) and the parity harness
+(`just test-parity-linux`), which start their own private display servers and
+need no host display. A test recipe no CI step runs is
+listed in the workflow's header as manual-only with its reason (the TCC-gated
+`just test-live-macos`, §9.4, among them); `just test` fails when a test recipe
+or a `nimble test` file is neither run nor listed.
 
 ## 11. What stays in Agent Harbor
 

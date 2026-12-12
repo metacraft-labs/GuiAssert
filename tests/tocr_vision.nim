@@ -65,6 +65,33 @@ proc renderFrame(ffmpeg: string, lavfiInput, outPath: string) =
   doAssert fileExists(outPath) and getFileSize(outPath) > 0,
     "fixture produced no file at " & outPath
 
+const
+  tinyTextFilter = "color=c=white:s=480x120," &
+    "drawtext=font='DejaVu Sans':text='TINYSCALE 7731':fontcolor=black:fontsize=7:" &
+    "x=(w-text_w)/2:y=(h-text_h)/2"
+    ## The small-text fixture of `e2e_ocr_upscale_small_text` and
+    ## `test_bbox_rescale`: "TINYSCALE 7731" in DejaVu Sans at 7 px, dark on
+    ## light. Both choices make "1x is unreadable, 3x reads it" a property of
+    ## the fixture rather than of the host that renders it:
+    ##
+    ## * The font is named. ffmpeg's default (`Sans`) is resolved through
+    ##   fontconfig aliases that the dev shell's fonts.conf takes from the
+    ##   host's `/etc/fonts/conf.d`. Where the host has them `Sans` is DejaVu
+    ##   Sans; where it has none, fontconfig picks "DejaVu Math TeX Gyre", in
+    ##   which tesseract reads "vvseaLE 7731" at 1x and 8 px (what CI's Linux
+    ##   runner read). A named family resolves to the same file either way.
+    ## * The size sits inside the window between the two claims, not at an
+    ##   edge of it. At 8 px tesseract already reads part of DejaVu Sans at
+    ##   1x, and how much depends on how FreeType hints the glyphs:
+    ##   "Toscais 771" with ffmpeg's default load flags, "TINSCALE 7731" with
+    ##   `ft_load_flags=force_autohint`. At 7 px it read at most two stray
+    ##   characters at 1x ("s i", "a1") under the default, `no_hinting` and
+    ##   `force_autohint` flags, and the whole string at 2x, 3x and 4x under
+    ##   all three. At 6 px 3x no longer reads it ("TINYZCALE 7732").
+    ##   Measured on x86_64-linux with the dev shell's ffmpeg 8.0 and
+    ##   tesseract 5.5.1 (psm 7); tesseract's `generic` and `avx2` arithmetic
+    ##   (`-c dotproduct=`) read every image the same.
+
 proc concat(words: seq[OcrWord]): string =
   var pieces: seq[string] = @[]
   for w in words:
@@ -124,12 +151,8 @@ suite "ocr vu9 e2e":
     let tmp = createTempDir("tocr_upscale_", "")
     defer: removeDir(tmp)
     let frame = tmp / "small.png"
-    # Small fontsize 8 dark-on-light text on a modest canvas.
-    renderFrame(ffmpeg,
-      "color=c=white:s=480x120," &
-      "drawtext=text='TINYSCALE 7731':fontcolor=black:fontsize=8:" &
-      "x=(w-text_w)/2:y=(h-text_h)/2",
-      frame)
+    # Small dark-on-light text on a modest canvas (see `tinyTextFilter`).
+    renderFrame(ffmpeg, tinyTextFilter, frame)
 
     let at1x = concat(runOcrEx(frame, initOcrOptions(psm = 7, upscale = 1.0)))
     let at3x = concat(runOcrEx(frame, initOcrOptions(psm = 7, upscale = 3.0)))
@@ -151,11 +174,7 @@ suite "ocr vu9 e2e":
     let tmp = createTempDir("tocr_bbox_", "")
     defer: removeDir(tmp)
     let frame = tmp / "bboxsrc.png"
-    renderFrame(ffmpeg,
-      "color=c=white:s=480x120," &
-      "drawtext=text='TINYSCALE 7731':fontcolor=black:fontsize=8:" &
-      "x=(w-text_w)/2:y=(h-text_h)/2",
-      frame)
+    renderFrame(ffmpeg, tinyTextFilter, frame)
 
     let (origW, origH) = probeImageSize(frame)
     check origW == 480

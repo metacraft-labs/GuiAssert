@@ -70,6 +70,11 @@ type
     outPath*: string
     fps*: float
     durationMs*: Option[int] ## none: until stopped
+    noCursor*: bool
+      ## Leave the pointer out of the frames where the backend would draw it
+      ## (macOS, the screencast portal, wlroots). A video whose pointer is
+      ## drawn afterwards from the input timeline asks for this, so it never
+      ## shows two. The X11 recorder never draws the pointer.
 
   WindowFilter* = object
     ## The `windows` verb's query. Unset criteria match everything.
