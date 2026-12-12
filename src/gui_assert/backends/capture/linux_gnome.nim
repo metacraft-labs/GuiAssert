@@ -12,7 +12,9 @@
 ##   id `get_id()`, the frame rectangle as `bounds`, the pid, the
 ##   application's name from the shell's window tracker as `app` and the
 ##   Wayland app id or X11 class as `appId`, the title, the monitor, focus,
-##   minimized). `onScreen` is "not minimized and on the active workspace";
+##   minimized). `onScreen` is "shown by the compositor, not minimized and
+##   on the active workspace" (a window Mutter knows but has not shown yet
+##   is listed with `--include-offscreen` only);
 ##   the order is Mutter's stacking order, front to back; windows of the
 ##   normal stack layer are layer 0, other layers keep Mutter's
 ##   `MetaStackLayer` value (and are listed with `--all-layers`). `document`
@@ -75,13 +77,23 @@ const
     "return global.display.sort_windows_by_stacking(ws).reverse().map(w => { " &
     "const r = w.get_frame_rect(); const app = tracker.get_window_app(w); " &
     "const onWs = w.is_on_all_workspaces() || w.get_workspace() === active; " &
+    "const actor = w.get_compositor_private(); " &
     "return {id: String(w.get_id()), pid: w.get_pid(), " &
     "app: (app ? app.get_name() : null), appId: w.get_wm_class() || null, " &
     "title: w.get_title(), x: r.x, y: r.y, width: r.width, height: r.height, " &
     "monitor: w.get_monitor(), layer: w.get_layer(), " &
     "normalLayer: w.get_layer() === Meta.StackLayer.NORMAL, " &
-    "minimized: w.minimized, onScreen: !w.minimized && onWs, focused: w.has_focus()}; }); })()"
+    "minimized: w.minimized, onScreen: !w.minimized && onWs, " &
+    "shown: !!actor && actor.visible, focused: w.has_focus()}; }); })()"
     ## The windows, front to back, as `parseGnomeWindows` reads them.
+    ## `shown` is whether the compositor shows the window: its
+    ## `MetaWindowActor` is visible. Mutter knows a window, with its
+    ## frame, title and pid, from the client's first buffer, but shows
+    ## it only at the next stage update (its `CALC_SHOWING` later; until
+    ## then it is not in the stack either, and `get_layer()` answers the
+    ## invalid `META_LAYER_LAST`). A loaded shell can serve several
+    ## `Eval` calls in that gap. See `compositor.c`, "MetaCompositor",
+    ## and `meta-later.c` in https://gitlab.gnome.org/GNOME/mutter.
 
 proc parseGnomeDisplays*(j: JsonNode): seq[Display] =
   ## The displays of a `displaysJs` result. Raises `ValueError` for
@@ -107,7 +119,13 @@ proc parseGnomeWindows*(j: JsonNode): seq[Window] =
       bounds: rect(w{"x"}.getInt, w{"y"}.getInt, w{"width"}.getInt, w{"height"}.getInt),
       display: (if monitor >= 0: some($monitor) else: none(string)),
       layer: (if w{"normalLayer"}.getBool: 0 else: w{"layer"}.getInt),
-      onScreen: w{"onScreen"}.getBool, focused: w{"focused"}.getBool,
+      # On screen only once the compositor shows it: a window Mutter has
+      # not shown yet has no pixels on screen and no place in the stacking
+      # order, and `app-launch --wait-window-ms` waits for an on-screen
+      # window, so the window it answers with is one the default
+      # `windows` lists too (spec §7.5, `app-launch`).
+      onScreen: w{"onScreen"}.getBool and w{"shown"}.getBool,
+      focused: w{"focused"}.getBool,
       minimized: w{"minimized"}.getBool)
 
 # ---------------------------------------------------------------------------
