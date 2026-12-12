@@ -249,9 +249,9 @@ proc startHeadless(t: SwayTarget) =
   # the host's /etc/dbus-1/session.conf (absent where no system D-Bus is
   # installed, and the compositor never starts) and which stands between
   # this target and the compositor it has to stop. With the bus set, the
-  # wrapper execs the compositor directly. `startSessionBus` configures the
-  # daemon from its own package, never from the host. The portals need the
-  # display, so they start once sway is up.
+  # wrapper execs the compositor directly. `startSessionBus` writes the
+  # daemon's configuration itself (`privateBusArgs`), never reading the
+  # host's. The portals need the display, so they start once sway is up.
   try:
     t.bus = startSessionBus(t.runtimeDir, "sway", t.sessionEnv, withPortals = false)
   except OSError as e:

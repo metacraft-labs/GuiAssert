@@ -12,10 +12,13 @@
 ##   * `xdg-desktop-portal-gtk` and `xdg-desktop-portal`, started directly
 ##     (not bus-activated), the frontend told to prefer the GTK backend;
 ##   * the AT-SPI bus, when a client asks for it, activated from the pinned
-##     launcher (`GUI_ASSERT_ATSPI_BUS_LAUNCHER`, `a11yActivationArgs`).
+##     launcher (`GUI_ASSERT_ATSPI_BUS_LAUNCHER`, `privateBusArgs`);
+##   * every other service the bus activates, from the service directories
+##     of the packages the session runs (`GUI_ASSERT_DBUS_SERVICE_DIRS`,
+##     `sessionServiceDirs`), never from the host's (`privateBusArgs`).
 ##
-## Nothing on the host — its session bus, its dconf database, its portals —
-## is read or written.
+## Nothing on the host — its session bus, its dconf database, its portals,
+## its D-Bus services — is read or written.
 ##
 ## Settings portal: https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html
 
@@ -97,41 +100,92 @@ proc xmlEscape(s: string): string =
     of '>': result.add "&gt;"
     else: result.add c
 
-proc a11yActivationArgs*(runtimeDir, dbusDaemon, launcher: string): seq[string] =
-  ## How to start `dbusDaemon` as a session bus that activates `launcher`
-  ## for `org.a11y.Bus`, the AT-SPI bus launcher.
+const sessionLimits = [
+  ("max_incoming_bytes", "1000000000"), ("max_incoming_unix_fds", "250000000"),
+  ("max_outgoing_bytes", "1000000000"), ("max_outgoing_unix_fds", "250000000"),
+  ("max_message_size", "1000000000"), ("service_start_timeout", "120000"),
+  ("auth_timeout", "240000"), ("pending_fd_timeout", "150000"),
+  ("max_completed_connections", "100000"), ("max_incomplete_connections", "10000"),
+  ("max_connections_per_user", "100000"), ("max_pending_service_starts", "10000"),
+  ("max_names_per_connection", "50000"), ("max_match_rules_per_connection", "50000"),
+  ("max_replies_per_connection", "50000")]
+  ## The limits of dbus's own session configuration (`share/dbus-1/session.conf`,
+  ## dbus 1.14): out of reach, as for a bus that runs as its only user, not
+  ## the daemon's built-in defaults, which are a system bus's.
+
+proc sessionServiceDirs*(): seq[string] =
+  ## The service directories named by `GUI_ASSERT_DBUS_SERVICE_DIRS`
+  ## (`:`-separated): those of the packages the session runs, whose
+  ## programs activate the package's own services. GuiAssert's flake names
+  ## the portal frontend's (its permission store and document portal) and
+  ## its GTK backend's and, in the dev shell, the wlroots backend's and GNOME
+  ## Shell's (its notification, screencast and calendar services). Unset,
+  ## the bus activates only the AT-SPI bus launcher (`privateBusArgs`).
+  ## Raises `OSError` naming an entry that is not an absolute path to a
+  ## directory.
+  for dir in getEnv("GUI_ASSERT_DBUS_SERVICE_DIRS").split(':'):
+    if dir.len == 0: continue
+    if not dir.isAbsolute or not dirExists(dir):
+      raise newException(OSError, "GUI_ASSERT_DBUS_SERVICE_DIRS names " & dir &
+                         ", which is not an absolute path to a directory")
+    result.add dir
+
+proc privateBusArgs*(runtimeDir, address, launcher: string;
+                     serviceDirs: openArray[string]): seq[string] =
+  ## How to start a `dbus-daemon` as the session's private bus, listening on
+  ## `address`: with a configuration of its own, written under `runtimeDir`,
+  ## that names every directory the bus activates services from.
   ##
-  ## A GTK program on the bus (the GTK portal backend, GNOME Shell) asks for
-  ## `org.a11y.Bus` as it starts, and the bus activates whatever its service
-  ## directories name for it. Those are `$XDG_DATA_DIRS/dbus-1/services`
-  ## (`<standard_session_servicedirs/>`): at-spi2-core's own launcher from
-  ## the toolkit's package, or the host's. nixpkgs builds that launcher to
-  ## run its accessibility bus with `/run/current-system/sw/bin/dbus-broker-launch`
-  ## (or `dbus-daemon`), a path only a NixOS host has; elsewhere it owns
-  ## the name but answers every `GetAddress` with an error, and no other
-  ## launcher can then take the name. So the bus is given a configuration
-  ## of its own: a service directory under `runtimeDir` naming `launcher`,
-  ## listed before the package configuration's standard directories (the
-  ## first directory that names a service wins: D-Bus Specification,
-  ## "Message Bus Starting Services"; dbus-daemon(1), `<servicedir>`), then
-  ## that configuration itself. Falls back to `sessionBusArgs` when
-  ## `launcher` is "" or the daemon's package has no session configuration.
+  ## The bus activates what its service directories name, the first
+  ## directory that names a service winning (D-Bus Specification, "Message
+  ## Bus Starting Services"; dbus-daemon(1), `<servicedir>`). dbus's own
+  ## `session.conf` names the standard session service directories
+  ## (`<standard_session_servicedirs/>`), which the daemon takes from the
+  ## environment it starts in: `$XDG_DATA_HOME/dbus-1/services` (by default
+  ## the user's ~/.local/share) and each `$XDG_DATA_DIRS/dbus-1/services`,
+  ## and XDG_DATA_DIRS in GuiAssert's dev shell ends with the host's
+  ## /usr/share. A name that only the host provides would be started from
+  ## the host's program. It also includes the host's /etc/dbus-1
+  ## configuration, which can name more. So that file is not included: this
+  ## configuration has its bus type, authentication, policy and limits, and
+  ## names, in order,
+  ##
+  ##   * with `launcher`, a service directory under `runtimeDir` naming it
+  ##     for `org.a11y.Bus`, the AT-SPI bus launcher. A GTK program on the
+  ##     bus (the GTK portal backend, GNOME Shell) asks for that name as it
+  ##     starts. nixpkgs builds at-spi2-core's own launcher to run its
+  ##     accessibility bus with `/run/current-system/sw/bin/dbus-broker-launch`
+  ##     (or `dbus-daemon`), a path only a NixOS host has; elsewhere it owns
+  ##     the name but answers every `GetAddress` with an error, and no other
+  ##     launcher can then take the name;
+  ##   * `serviceDirs` (`sessionServiceDirs`).
   ##
   ## https://dbus.freedesktop.org/doc/dbus-specification.html#message-bus-starting-services
-  let conf = dbusDaemon.parentDir.parentDir / "share" / "dbus-1" / "session.conf"
-  if launcher.len == 0 or dbusDaemon.len == 0 or not fileExists(conf):
-    return sessionBusArgs(dbusDaemon)
-  # Not `<runtimeDir>/dbus-1`, which the daemon keeps for transient services.
-  let services = runtimeDir / "bus-config" / "services"
-  createDir(services)
-  writeFile(services / "org.a11y.Bus.service",
-            "[D-BUS Service]\nName=org.a11y.Bus\nExec=" & launcher & "\n")
-  let own = runtimeDir / "bus-config" / "session.conf"
-  writeFile(own, "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus " &
+  ## https://dbus.freedesktop.org/doc/dbus-daemon.1.html
+  let config = runtimeDir / "bus-config"
+  createDir(config)
+  var dirs: seq[string]
+  if launcher.len > 0:
+    let services = config / "services"
+    createDir(services)
+    writeFile(services / "org.a11y.Bus.service",
+              "[D-BUS Service]\nName=org.a11y.Bus\nExec=" & launcher & "\n")
+    dirs.add services
+  dirs.add serviceDirs
+  var conf = "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus " &
     "Configuration 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/" &
-    "busconfig.dtd\">\n<busconfig>\n  <servicedir>" & xmlEscape(services) &
-    "</servicedir>\n  <include>" & xmlEscape(conf) & "</include>\n</busconfig>\n")
-  @["--config-file=" & own]
+    "busconfig.dtd\">\n<busconfig>\n  <type>session</type>\n  <keep_umask/>\n" &
+    "  <listen>" & xmlEscape(address) & "</listen>\n  <auth>EXTERNAL</auth>\n"
+  for dir in dirs:
+    conf.add "  <servicedir>" & xmlEscape(dir) & "</servicedir>\n"
+  conf.add "  <policy context=\"default\">\n" &
+    "    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n" &
+    "    <allow eavesdrop=\"true\"/>\n    <allow own=\"*\"/>\n  </policy>\n"
+  for (name, value) in sessionLimits:
+    conf.add "  <limit name=\"" & name & "\">" & value & "</limit>\n"
+  conf.add "</busconfig>\n"
+  writeFile(config / "session.conf", conf)
+  @["--config-file=" & config / "session.conf"]
 
 const gtkPortalBusName = "org.freedesktop.impl.portal.desktop.gtk"
   ## The GTK backend's bus name (`DBusName` in xdg-desktop-portal-gtk's
@@ -151,6 +205,7 @@ proc startSessionBus*(runtimeDir, desktopName: string;
   ## environment. Raises `OSError` naming what failed.
   let portalGtk = requireEnvPath("GUI_ASSERT_XDG_DESKTOP_PORTAL_GTK")
   let schemas = requireEnvPath("GUI_ASSERT_GSETTINGS_SCHEMAS")
+  let serviceDirs = sessionServiceDirs()
   result.runtimeDir = runtimeDir
   result.configDir = runtimeDir / "config"
   createDir(result.configDir / "xdg-desktop-portal")
@@ -175,13 +230,15 @@ proc startSessionBus*(runtimeDir, desktopName: string;
   for (k, v) in extraEnv: result.env[k] = v
 
   let dbusDaemon = findExe("dbus-daemon")
-  # The AT-SPI bus launcher a client's activation runs (`a11yActivationArgs`):
+  # The AT-SPI bus launcher a client's activation runs (`privateBusArgs`):
   # the pinned one, when GuiAssert's shell or package names it.
   let launcher = getEnv("GUI_ASSERT_ATSPI_BUS_LAUNCHER")
-  let busArgs = a11yActivationArgs(runtimeDir, dbusDaemon,
-                                   if fileExists(launcher): launcher else: "")
-  result.launch(dbusDaemon, busArgs & @["--nofork",
-                "--address=unix:path=" & busSocket], runtimeDir / "dbus.log")
+  let address = "unix:path=" & busSocket
+  let busArgs = privateBusArgs(runtimeDir, address,
+                               if fileExists(launcher): launcher else: "",
+                               serviceDirs)
+  result.launch(dbusDaemon, busArgs & @["--nofork", "--address=" & address],
+                runtimeDir / "dbus.log")
   let deadline = epochTime() + 5
   while not pathExists(busSocket):
     if epochTime() > deadline:

@@ -228,6 +228,12 @@
                 "--set-default"
                 "GUI_ASSERT_GSETTINGS_SCHEMAS"
                 "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}/glib-2.0/schemas"
+                # The service directories of the session's private bus: the
+                # portal frontend's (its permission store and document
+                # portal) and its GTK backend's, and no other.
+                "--set-default"
+                "GUI_ASSERT_DBUS_SERVICE_DIRS"
+                "${pkgs.xdg-desktop-portal}/share/dbus-1/services:${pkgs.xdg-desktop-portal-gtk}/share/dbus-1/services"
               ];
             in
             pkgs.stdenv.mkDerivation {
@@ -872,6 +878,15 @@
               # (`atspiLauncherFor`): a Linux tree live test starts the
               # accessibility bus of its private session with it.
               export GUI_ASSERT_ATSPI_BUS_LAUNCHER="${atspiLauncherFor pkgs}/libexec/at-spi-bus-launcher"
+              # The service directories of a target's private session bus,
+              # besides its AT-SPI bus launcher: those of the packages the
+              # session runs (the portal frontend, with its permission store
+              # and document portal; the GTK and wlroots backends; GNOME
+              # Shell, with its notification, screencast and calendar
+              # services). The bus names no other directory: XDG_DATA_DIRS
+              # here ends with the host's /usr/share, whose services it must
+              # never start.
+              export GUI_ASSERT_DBUS_SERVICE_DIRS="${pkgs.xdg-desktop-portal}/share/dbus-1/services:${pkgs.xdg-desktop-portal-gtk}/share/dbus-1/services:${pkgs.xdg-desktop-portal-wlr}/share/dbus-1/services:${pkgs.gnome-shell}/share/dbus-1/services"
               # Qt's platform plugins (xcb, wayland) for the Qt form fixture (GS7).
               export GUI_ASSERT_QT_PLUGIN_PATH="${pkgs.qt6.qtbase}/lib/qt-6/plugins"
               # The wlroots portal backend (ScreenCast for the linux-portal-pipewire

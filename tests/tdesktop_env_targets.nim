@@ -26,7 +26,9 @@
 ## the shared suite: a start that fails leaves no process and no runtime
 ## directory behind; GNOME Shell's GL drivers come from the pinned mesa,
 ## never from the host's /run/opengl-driver; and the private session bus
-## activates the pinned AT-SPI bus launcher for a client that asks for it.
+## activates the pinned AT-SPI bus launcher for a client that asks for it,
+## and no service from a data directory of the environment it starts in
+## (the host's /usr/share, the user's ~/.local/share).
 ##
 ## NEGATIVE CONTROLS: a stopped target makes `windows` and pointer operations
 ## fail BY NAME (`EnvError` naming the target and operation); an unknown
@@ -362,6 +364,86 @@ suite "the private session bus":
     finally:
       bus.stop()
       removeRuntimeTree(dir)
+    check processesUsing(dir).len == 0
+
+  test "no service is listed or started from the caller's data directories":
+    # The bus must take its service directories from the session, never from
+    # the environment it starts in. The standard session service directories
+    # are `$XDG_DATA_HOME/dbus-1/services` (by default the user's
+    # ~/.local/share) and each `$XDG_DATA_DIRS/dbus-1/services` (D-Bus
+    # Specification, "Message Bus Starting Services"), and XDG_DATA_DIRS in
+    # GuiAssert's dev shell ends with the host's /usr/share: a name only the
+    # host provides would be started from a host program. A service file for
+    # a name no package of the session provides is put in each, naming a
+    # program that leaves a mark when it runs (and exits with an error, so a
+    # bus that starts it answers at once); the bus must neither list the
+    # name nor start it.
+    let dir = createTempDir("guienv-", "", "/tmp")
+    let host = createTempDir("guienv-host-", "", "/tmp")
+    let mark = host / "started"
+    let planted = [("data-dirs", "org.guiassert.test.HostDataDirs"),
+                   ("data-home", "org.guiassert.test.HostDataHome")]
+    for (sub, name) in planted:
+      createDir(host / sub / "dbus-1" / "services")
+      writeFile(host / sub / "dbus-1" / "services" / name & ".service",
+        "[D-BUS Service]\nName=" & name & "\nExec=" & findExe("sh") &
+        " -c 'echo " & name & " >> " & mark & "; exit 1'\n")
+    var env = newStringTable(modeCaseSensitive)
+    env["XDG_RUNTIME_DIR"] = dir
+    env["XDG_DATA_DIRS"] = getEnv("XDG_DATA_DIRS", "/usr/local/share:/usr/share") &
+                           ":" & host / "data-dirs"
+    env["XDG_DATA_HOME"] = host / "data-home"
+    var bus = startSessionBus(dir, "test", env, withPortals = false)
+    try:
+      let (names, code) = bus.call(@["gdbus", "call", "--session", "-d",
+        "org.freedesktop.DBus", "-o", "/org/freedesktop/DBus", "-m",
+        "org.freedesktop.DBus.ListActivatableNames"])
+      checkpoint names
+      check code == 0
+      # Control: the list holds the session's own service, the pinned AT-SPI
+      # bus launcher, so a name missing from it is missing from a real list.
+      check "'org.a11y.Bus'" in names
+      # The services of the packages the session runs, which GuiAssert's
+      # shell names in GUI_ASSERT_DBUS_SERVICE_DIRS, stay activatable.
+      for services in getEnv("GUI_ASSERT_DBUS_SERVICE_DIRS").split(':'):
+        if services.len == 0: continue
+        for file in walkFiles(services / "*.service"):
+          for line in readFile(file).splitLines:
+            if line.startsWith("Name="):
+              check ("'" & line["Name=".len .. ^1].strip & "'") in names
+      for (sub, name) in planted:
+        check ("'" & name & "'") notin names
+        let (reply, scode) = bus.call(@["gdbus", "call", "--session", "-d",
+          "org.freedesktop.DBus", "-o", "/org/freedesktop/DBus", "-m",
+          "org.freedesktop.DBus.StartServiceByName", name, "0"])
+        checkpoint sub & ": " & reply
+        check scode != 0
+        check "org.freedesktop.DBus.Error.ServiceUnknown" in reply
+      # StartServiceByName returns once a started program has exited, so a
+      # program the bus ran has left its mark by now.
+      checkpoint(if fileExists(mark): readFile(mark) else: "")
+      check not fileExists(mark)
+    finally:
+      bus.stop()
+      removeRuntimeTree(dir)
+      removeDir(host)
+    check processesUsing(dir).len == 0
+
+  test "a service directory that does not exist fails the start by name":
+    # GUI_ASSERT_DBUS_SERVICE_DIRS naming a directory that does not exist
+    # is a wrong shell, not a bus that quietly activates less.
+    let dir = createTempDir("guienv-", "", "/tmp")
+    var env = newStringTable(modeCaseSensitive)
+    env["XDG_RUNTIME_DIR"] = dir
+    var bus: SessionBus
+    var failure = ""
+    withEnv("GUI_ASSERT_DBUS_SERVICE_DIRS", "/nonexistent/dbus-1/services"):
+      try: bus = startSessionBus(dir, "test", env, withPortals = false)
+      except OSError as e: failure = e.msg
+    bus.stop()
+    removeRuntimeTree(dir)
+    checkpoint failure
+    check "GUI_ASSERT_DBUS_SERVICE_DIRS names /nonexistent/dbus-1/services" in failure
     check processesUsing(dir).len == 0
 
 if "sway" in targetNames:
