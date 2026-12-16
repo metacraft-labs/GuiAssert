@@ -119,7 +119,7 @@ suite "capture: argv builders":
     check valueAfter(argv, "-vf") == "crop=640:480:10:20"
     check hasFlag(argv, "avfoundation")
     check valueAfter(argv, "-t") == "5.000"
-    check argv[^1] == "/tmp/out.mp4"
+    check argv[^1] == "file:/tmp/out.mp4"
 
   test "buildArgv(rbAvfoundation, no region) emits no -vf":
     var opts = defaultCaptureOptions()
@@ -185,6 +185,33 @@ suite "capture: argv builders":
     opts.output = "/tmp/out.mp4"
     let argv = buildWfRecorderArgv(opts, "libx264")
     check argv == @["-f", "/tmp/out.mp4", "-c", "libx264"]
+
+  test "buildAvfoundationArgv writes a dash-prefixed output as a file":
+    var opts = defaultCaptureOptions()
+    opts.output = "-out.mp4"
+    let argv = buildAvfoundationArgv(opts, 0)
+    check argv[^1] == "file:-out.mp4"
+    check "-out.mp4" notin argv
+    opts.output = "pipe:1"
+    check buildAvfoundationArgv(opts, 0)[^1] == "file:pipe:1"
+
+  test "buildWindowsArgv writes a dash-prefixed output as a file":
+    var opts = defaultCaptureOptions()
+    opts.output = "-out.mp4"
+    let argv = buildWindowsArgv(opts, rbDdagrab)
+    check argv[^1] == "file:-out.mp4"
+    check "-out.mp4" notin argv
+    opts.output = "pipe:1"
+    check buildWindowsArgv(opts, rbGdiGrab)[^1] == "file:pipe:1"
+
+  test "buildX11GrabArgv writes a dash-prefixed output as a file":
+    var opts = defaultCaptureOptions()
+    opts.output = "-out.mp4"
+    let argv = buildX11GrabArgv(opts, ":0")
+    check argv[^1] == "file:-out.mp4"
+    check "-out.mp4" notin argv
+    opts.output = "pipe:1"
+    check buildX11GrabArgv(opts, ":0")[^1] == "file:pipe:1"
 
 suite "capture: macOS device index parser":
 

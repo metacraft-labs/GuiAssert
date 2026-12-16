@@ -137,7 +137,8 @@ suite "video_analysis pure":
       "/tmp/out/f_%05d.png")
     check url in sample
     check "/tmp/in.mp4" notin sample
-    check "/tmp/out/f_%05d.png" in sample
+    check "file:/tmp/out/f_%05d.png" in sample
+    check "/tmp/out/f_%05d.png" notin sample
     var hasFps = false
     var hasScale = false
     for a in sample:
@@ -148,15 +149,79 @@ suite "video_analysis pure":
 
     let extract = buildExtractFrameArgv("/tmp/in.mp4", 1.5, "/tmp/frame.png")
     check "-ss" in extract
-    check "/tmp/frame.png" in extract
+    check "file:/tmp/frame.png" in extract
+    check "/tmp/frame.png" notin extract
     check url in extract
     check "/tmp/in.mp4" notin extract
+
+  test "buildExtractFrameArgv writes a dash-prefixed output as a file":
+    # The output is ffmpeg's last positional argument. A raw name that
+    # starts with `-` is an option (`Unrecognized option 'out.png'`).
+    let argv = buildExtractFrameArgv("-in.mp4", 1.5, "-out.png")
+    check argv[^1] == "file:-out.png"
+    check "-out.png" notin argv
+    check "file:-in.mp4" in argv
+
+  test "buildSampleFramesArgv writes a dash-prefixed output pattern as a file":
+    let argv = buildSampleFramesArgv("-in.mp4", 2.0, 320, "-f_%05d.png")
+    check argv[^1] == "file:-f_%05d.png"
+    check "-f_%05d.png" notin argv
+    check "file:-in.mp4" in argv
+
+  test "buildContactSheetArgv writes a dash-prefixed output as a file":
+    # The input is an image2 sequence pattern and stays raw; only the
+    # output file is forced onto the file protocol.
+    let argv = buildContactSheetArgv("dir/%05d.png", 2, 2, "-sheet.png")
+    check "dir/%05d.png" in argv
+    check argv[^1] == "file:-sheet.png"
+    check "-sheet.png" notin argv
+    let protocol = buildContactSheetArgv("dir/%05d.png", 1, 1, "pipe:1.png")
+    check protocol[^1] == "file:pipe:1.png"
+    check "pipe:1.png" notin protocol
 
 # ---------------------------------------------------------------------------
 # End-to-end against real ffmpeg
 # ---------------------------------------------------------------------------
 
 suite "video_analysis e2e":
+  test "e2e_dash_prefixed_extract_output_is_that_file":
+    # The bug: `ffmpeg ... -frames:v 1 -out.png` reports
+    # `Unrecognized option 'out.png'`. `file:-out.png` writes ./-out.png.
+    let ffmpeg = resolveFfmpegForFixture()
+    let tmp = createTempDir("tvideo_dash_", "")
+    defer: removeDir(tmp)
+    let src = tmp / "one.mp4"
+    let made = startProcess(
+      command = ffmpeg,
+      args = @[
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=red:s=32x32:d=0.2:r=5",
+        "-frames:v", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", src
+      ],
+      env = sanitizedEnvFor(ffmpeg),
+      options = {poStdErrToStdOut}
+    )
+    let madeOut = made.outputStream.readAll()
+    let madeCode = made.waitForExit()
+    made.close()
+    doAssert madeCode == 0, madeOut
+    let argv = buildExtractFrameArgv(src, 0.0, "-out.png")
+    check argv[^1] == "file:-out.png"
+    let got = startProcess(
+      command = ffmpeg,
+      workingDir = tmp,
+      args = argv,
+      env = sanitizedEnvFor(ffmpeg),
+      options = {poStdErrToStdOut}
+    )
+    let output = got.outputStream.readAll()
+    let code = got.waitForExit()
+    got.close()
+    check code == 0
+    if code != 0: echo output
+    let written = tmp / "-out.png"
+    check fileExists(written) and getFileSize(written) > 0
+
   test "e2e_segment_two_state_video":
     let ffmpeg = resolveFfmpegForFixture()
     let tmp = createTempDir("tvideo_e2e_", "")

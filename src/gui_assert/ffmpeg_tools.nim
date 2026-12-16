@@ -30,19 +30,36 @@ proc resolveFfmpegBinary*(): string =
     )
   return p
 
+func ffmpegFileUrl(path: string): string =
+  ## `path` behind the `file:` protocol
+  ## (https://ffmpeg.org/ffmpeg-protocols.html#file). ffmpeg strips exactly
+  ## one `file:` and uses the rest as a path, relative to the current
+  ## directory when `path` is relative. Not made absolute: that would read
+  ## the current directory, an effect (and an `OSError`) the pure argv
+  ## builders must not acquire.
+  "file:" & path
+
 func ffmpegInputUrl*(path: string): string =
-  ## The argument to give ffmpeg or ffprobe for the input FILE at `path`:
-  ## the path behind the `file:` protocol
-  ## (https://ffmpeg.org/ffmpeg-protocols.html#file). Given raw, a name that
-  ## starts with `-` is read as an option (ffprobe's input is positional),
-  ## and a name such as `pipe:0`, `concat:a|b` or `http://…` selects another
-  ## protocol; behind `file:` each is read as the file it names, relative to
-  ## the current directory when `path` is relative (ffmpeg strips exactly one
-  ## `file:` and opens the rest as a path). Every ffmpeg / ffprobe invocation
-  ## in GuiAssert that reads a caller's file passes it through here.
+  ## The argument to give ffmpeg or ffprobe for the input FILE at `path`.
+  ## Given raw, a name that starts with `-` is read as an option (ffprobe's
+  ## input is positional), and a name such as `pipe:0`, `concat:a|b` or
+  ## `http://…` selects another protocol; behind `file:` each is read as the
+  ## file it names. Every ffmpeg / ffprobe invocation in GuiAssert that reads
+  ## a caller's file passes it through here.
   ##
   ## Deliberately not made absolute: that would read the current directory,
   ## an effect (and an `OSError`) the pure argv builders of `video_analysis`
   ## and `vision_windows` must not acquire (their signatures are part of the
   ## frozen legacy API, `tests/tcore_shims.nim`).
-  "file:" & path
+  ffmpegFileUrl(path)
+
+func ffmpegOutputUrl*(path: string): string =
+  ## The argument to give ffmpeg for the output FILE at `path`. The output
+  ## is the last positional argument, so a raw name that starts with `-` is
+  ## parsed as an option (`Unrecognized option 'out.png'`), and a raw name
+  ## such as `pipe:1` selects that protocol instead of a file. The `file:`
+  ## protocol names the file for muxers the same way `ffmpegInputUrl` names
+  ## it for demuxers, including an image2 sequence pattern (`dir/f_%05d.png`).
+  ## A deliberate protocol output (`pipe:1` for raw frames on stdout) is not
+  ## passed through here.
+  ffmpegFileUrl(path)
