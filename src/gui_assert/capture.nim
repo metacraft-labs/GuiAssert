@@ -294,7 +294,9 @@ proc buildAvfoundationArgv*(opts: CaptureOptions, screenDeviceIndex: int):
     seq[string] =
   ## ffmpeg argv for a macOS avfoundation capture. Region cropping is
   ## applied through the `crop` filter because avfoundation cannot natively
-  ## crop the captured frame.
+  ## crop the captured frame. The output path is
+  ## `ffmpegOutputUrl(opts.output)`, so a name that starts with `-` or looks
+  ## like a protocol is still that file.
   result = @[
     "-hide_banner",
     "-y",
@@ -316,13 +318,14 @@ proc buildAvfoundationArgv*(opts: CaptureOptions, screenDeviceIndex: int):
     "-preset", "ultrafast",
     "-movflags", "+faststart",
   ]
-  result.add opts.output
+  result.add ffmpegOutputUrl(opts.output)
 
 proc buildWindowsArgv*(opts: CaptureOptions, backend: ResolvedBackend):
     seq[string] =
   ## ffmpeg argv for ddagrab / gdigrab. ddagrab uses the Desktop
   ## Duplication API (preferred); gdigrab is the legacy fallback. Both
   ## support native region cropping via offset_x/offset_y + video_size.
+  ## The output path is `ffmpegOutputUrl(opts.output)`.
   result = @[
     "-hide_banner",
     "-y",
@@ -361,11 +364,12 @@ proc buildWindowsArgv*(opts: CaptureOptions, backend: ResolvedBackend):
     "-preset", "ultrafast",
     "-movflags", "+faststart",
   ]
-  result.add opts.output
+  result.add ffmpegOutputUrl(opts.output)
 
 proc buildX11GrabArgv*(opts: CaptureOptions, display: string): seq[string] =
   ## ffmpeg argv for a Linux X11 capture. x11grab encodes the region via
-  ## "+x,y" suffix on the input display + `-video_size WxH`.
+  ## "+x,y" suffix on the input display + `-video_size WxH`. The output
+  ## path is `ffmpegOutputUrl(opts.output)`.
   result = @[
     "-hide_banner",
     "-y",
@@ -389,7 +393,7 @@ proc buildX11GrabArgv*(opts: CaptureOptions, display: string): seq[string] =
     "-preset", "ultrafast",
     "-movflags", "+faststart",
   ]
-  result.add opts.output
+  result.add ffmpegOutputUrl(opts.output)
 
 proc buildWfRecorderArgv*(opts: CaptureOptions, codec: string): seq[string] =
   ## wf-recorder argv. No `-t`: the caller drives the stop via SIGINT.

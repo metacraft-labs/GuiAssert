@@ -40,7 +40,7 @@
 import std/[json, options, os, posix, strutils, tables, algorithm]
 
 import ../../core/[geometry, desktop_types, interfaces, contract, mp4, png, image, sha256]
-import ../../[cancel, state_store]
+import ../../[cancel, ffmpeg_tools, state_store]
 import ../../desktop_env/helpers as linux_helpers
 
 const
@@ -459,9 +459,10 @@ proc rawRgbEncoder*(ffmpeg, width, height: string, fps: float, outPath: string):
   ## `portal_screencast --fps`, `wlr_screencopy record`): ffmpeg reading raw
   ## RGB24 frames of `width`x`height` at a constant `fps` on its standard
   ## input, and writing them losslessly (H.264 RGB, `libx264rgb -qp 0`) in
-  ## MP4 to `outPath` once its input ends. The size may be the helpers'
-  ## `%W%` / `%H%` placeholders, which they replace by the size of the first
-  ## frame.
+  ## MP4 to `outPath` once its input ends. `outPath` goes through
+  ## `ffmpegOutputUrl`, so the name is that file even when it starts with
+  ## `-` or looks like a protocol. The size may be the helpers' `%W%` /
+  ## `%H%` placeholders, which they replace by the size of the first frame.
   ##
   ## Lossless because a recording is the source of a video, not the video: a
   ## lossy capture is one more generation, and its 4:2:0 chroma blurred every
@@ -479,7 +480,7 @@ proc rawRgbEncoder*(ffmpeg, width, height: string, fps: float, outPath: string):
     # No B-frames: the track then needs no presentation delay, so its
     # duration and its edit list agree (what core/mp4 and ffprobe read).
     "-bf", "0", "-pix_fmt", "rgb24",
-    "-f", "mp4", outPath]
+    "-f", "mp4", ffmpegOutputUrl(outPath)]
 
 proc adoptPng*(backend, tmp, outPath: string, origin: Point, logicalWidth: int,
                source: ImageSource): ImageRef =
