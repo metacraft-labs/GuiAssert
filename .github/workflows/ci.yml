@@ -46,7 +46,8 @@
 # reason CI cannot run it. `just test` checks this (tests/test_ci_coverage.sh),
 # so a new recipe or suite file fails it until CI runs it or it is listed.
 # Recipes whose files CI already runs inside another step (`test-contract`,
-# `test-pacing`, `test-dev-shell-ffmpeg` within `just test`) need no step.
+# `test-pacing`, `test-dev-shell-ffmpeg`, `test-dev-shell-fontconfig` within
+# `just test`) need no step.
 #
 #   manual-only: test-live-macos: the TCC-gated macOS live suites (-d:tccLive) need the Screen Recording grant on the signed helper bundle, which CI runners are never given (Planned-Work/Desktop-Substrate.md §9.4); live macOS evidence is recorded from a host with the grants.
 #   manual-only: test-capture-reports-macos: macOS only; it launches the signed helper app through LaunchServices and queries a live window server, so it needs a logged-in GUI (Aqua) session, which the self-hosted macOS runner, a background service, is not known to have. Move it into the macOS leg once that runner is shown to run a GUI session.
