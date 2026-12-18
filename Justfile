@@ -37,12 +37,17 @@ default: test
 
 # Run the complete counted population through the same strict runner used by
 # `nimble test`.
-test: test-dev-shell-ffmpeg test-ci-coverage
+test: test-dev-shell-ffmpeg test-dev-shell-fontconfig test-ci-coverage
     bash scripts/run-default-tests.sh
 
 # The dev shell's ffmpeg can record an X display (x11grab), on Linux.
 test-dev-shell-ffmpeg:
     bash tests/test_dev_shell_ffmpeg_x11grab.sh
+
+# The dev shell's fontconfig resolves generic families to pinned DejaVu and
+# does not load the host's /etc/fonts (run inside `nix develop`).
+test-dev-shell-fontconfig:
+    bash tests/test_dev_shell_fontconfig.sh
 
 # CI runs every test recipe and every `nimble test` file, or ci.yml lists the
 # recipe as manual-only with its reason (pure text check, no display).
