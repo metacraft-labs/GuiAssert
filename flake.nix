@@ -161,7 +161,8 @@
           # linux-sway the headless sway with its own session bus and settings
           # portal (the portal frontend, its GTK backend and the GSettings
           # schemas are named by the GUI_ASSERT_* variables below), linux-xvfb
-          # Xvfb, its own dbus-daemon and Openbox; `--vnc` runs wayvnc (sway)
+          # Xvfb (at 96 DPI), xrdb (the session's Xft.dpi resource), its own
+          # dbus-daemon and Openbox; `--vnc` runs wayvnc (sway)
           # or x11vnc (Xvfb); every session starts its AT-SPI bus with the
           # launcher `atspiLauncherFor` builds. linux-gnome needs GNOME Shell,
           # which the package does not carry (it is large and only that
@@ -171,6 +172,7 @@
           linuxSessionTools = with pkgs; [
             dbus
             xorg.xvfb
+            xorg.xrdb
             openbox
             wayvnc
             (x11vncFor pkgs)
@@ -769,6 +771,8 @@
             # PipeWire and WirePlumber.
             wf-recorder
             xorg.xvfb
+            # xrdb sets Xft.dpi on a linux-xvfb session before clients start.
+            xorg.xrdb
             xorg.libX11
             xorg.libXres
             xorg.libXfixes

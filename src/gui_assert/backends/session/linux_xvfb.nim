@@ -13,7 +13,14 @@
 ##   world-writable. The file is written in the Xau format
 ##   (https://gitlab.freedesktop.org/xorg/lib/libxau, `Xauth.h`) by
 ##   `xauthEntry`, with the wildcard family so it matches the local socket
-##   under any host name;
+##   under any host name. The server is started at **96 DPI** (`-dpi 96`),
+##   and before any client `xrdb -merge` sets the X resource `Xft.dpi: 96`
+##   on that display. GTK, and a GTK-integrated Chromium, take their device
+##   scale from the server's DPI and from that resource. Left at Xvfb's
+##   default of 100 DPI, with no `Xft.dpi`, Chromium picks a scale slightly
+##   above 1 and reports AT-SPI extents in those scaled pixels (a 1280x900
+##   window comes back near 1223x860), which frame placement cannot match
+##   to the window, so every element is left with `bounds` null;
 ## * its own **session bus**, `dbus-daemon --session`, ready when it prints
 ##   its address (`--print-address`);
 ## * **Openbox** (http://openbox.org/) as the window manager, with a private
@@ -62,6 +69,9 @@ const
   startStepMs = 10_000
     ## The bound of each start step (the session's own readiness bound,
     ## 10 s, cuts the whole start shorter in the starter).
+  sessionDpi = 96
+    ## The screen's DPI (`-dpi`) and `Xft.dpi`. 96 is device scale 1 for
+    ## GTK and for a GTK-integrated Chromium (module doc).
   vncAttempts = 3
   familyWild = 0xFFFF
     ## Xau's FamilyWild: an entry that matches any address.
@@ -93,7 +103,7 @@ proc parseDisplayFd*(text: string): int =
 
 proc xvfbPreflight(env: Table[string, string], vnc: bool) =
   ## What an Xvfb session needs, checked before anything is started.
-  for tool in ["Xvfb", "openbox", "dbus-daemon"]:
+  for tool in ["Xvfb", "openbox", "dbus-daemon", "xrdb"]:
     discard requireOnPath(linuxXvfbSessionName, env, tool)
   requireAtspiLauncher(linuxXvfbSessionName, env)
   discard helperPath(LinuxCaptureConfig(env: env), linuxXvfbSessionName, "x11_probe")
@@ -113,6 +123,30 @@ proc launchWithFd3(env: Table[string, string], exe: string, args: seq[string],
   ## Xvfb's `-displayfd 3` and dbus-daemon's `--print-address=3` write.
   launchLogged(env, "/bin/sh", @["-c", "exec " & quoteShellCommand(@[exe] & args) &
     " 3>" & quoteShell(fd3), "sh"], log)
+
+proc mergeXftDpi(env: OrderedTable[string, string]) =
+  ## `Xft.dpi: 96` on the session display, before any client starts. `xrdb
+  ## -merge -` reads the resource from its standard input and merges it into
+  ## the display's resource database (xrdb(1)).
+  let xrdb = findExe("xrdb")
+  if xrdb.len == 0:
+    raise newException(OSError, "xrdb is not on PATH")
+  let p = startProcess(xrdb, args = ["-merge", "-"],
+                       env = childEnv(env, baseEnvUnset).toStringTable,
+                       options = {poStdErrToStdOut})
+  var why = ""
+  try:
+    p.inputStream.write("Xft.dpi: " & $sessionDpi & "\n")
+    p.inputStream.flush()
+    p.inputStream.close()
+    let code = p.waitForExit(5000)
+    let output = p.outputStream.readAll()
+    if code != 0:
+      if p.running: p.kill()
+      why = "xrdb did not set Xft.dpi (exit " & $code & "): " & output.strip
+  finally:
+    p.close()
+  if why.len > 0: raise newException(OSError, why)
 
 proc xvfbHostStart(spec: HostSpec): ServerRun =
   ## In the session host: Xvfb, its bus, Openbox, then x11vnc when asked.
@@ -134,7 +168,8 @@ proc xvfbHostStart(spec: HostSpec): ServerRun =
     writeAuth(auth, "0", cookie)
     let xvfb = launchWithFd3(childEnv(initOrderedTable[string, string](), baseEnvUnset),
       findExe("Xvfb"), @["-displayfd", "3", "-screen", "0",
-      $spec.width & "x" & $spec.height & "x24", "-nolisten", "tcp", "-noreset", "-auth", auth],
+      $spec.width & "x" & $spec.height & "x24", "-dpi", $sessionDpi,
+      "-nolisten", "tcp", "-noreset", "-auth", auth],
       rt / "displayfd", rt / "xvfb.log")
     procs.add xvfb
     var n = -1
@@ -155,6 +190,8 @@ proc xvfbHostStart(spec: HostSpec): ServerRun =
     env["GSETTINGS_BACKEND"] = "memory"
     env["GIO_USE_VFS"] = "local"
     createDir(rt / "config")
+    # Before any client: Xft.dpi 96, matching `-dpi` (module doc).
+    mergeXftDpi(env)
     # The session bus.
     let dbusDaemon = findExe("dbus-daemon")
     let dbus = launchWithFd3(childEnv(env, baseEnvUnset), dbusDaemon,
