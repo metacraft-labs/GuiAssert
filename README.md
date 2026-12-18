@@ -91,8 +91,8 @@ Contract 1.1 (GS17) adds what an unattended sign-in needs: `session-start
 given on stdin is not legible in it (else exit 5 / `secret-visible`).
 
 Another flake consumes the program as `packages.<system>.guiassert` of this
-flake, pinned by revision (on Linux it carries Xvfb, Openbox, x11vnc, wayvnc,
-sway and tesseract on its own PATH):
+flake, pinned by revision (on Linux it carries Xvfb, xrdb, Openbox, x11vnc,
+wayvnc, sway and tesseract on its own PATH):
 
 ```nix
 inputs.gui-assert.url = "github:metacraft-labs/GuiAssert/<rev>";

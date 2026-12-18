@@ -377,7 +377,14 @@ the host session, and says so.
 - **`linux-gnome`**: a private `gnome-shell --headless` (the existing
   `desktop_env/gnome` target).
 - **`linux-xvfb`**: Xvfb with a minimal window manager, for X11-only
-  applications; optional `x11vnc` (`--vnc` or `--vnc-socket`, §6.5).
+  applications; optional `x11vnc` (`--vnc` or `--vnc-socket`, §6.5). The
+  display is 96 DPI, device scale 1: the screen reports 96x96 dots per inch
+  and the X resource `Xft.dpi` is `96`, set before any client connects.
+  Toolkits that take their scale from either value (GTK, and a
+  GTK-integrated Chromium) otherwise run slightly above scale 1 at Xvfb's
+  default of 100 DPI, and report accessibility extents that cannot be
+  placed on their window (`Node.bounds` `null`, §7.5). A session whose
+  `Xft.dpi` cannot be set does not start.
 - **`linux-host`**: attach to the caller's sway or GNOME session
   (`attach…Target`), never modifying settings unless asked.
 

@@ -12,6 +12,15 @@
 ##   GNOME Shell, Xvfb);
 ## * Xvfb's access control: a client without the session's `XAUTHORITY` is
 ##   refused by the X server;
+## * the Xvfb session's screen is 96 by 96 dots per inch (`xdpyinfo`'s
+##   resolution line) and its `Xft.dpi` resource is 96, so a toolkit that
+##   derives its device scale from the server DPI or from that resource
+##   stays at scale 1. A GTK-integrated Chromium otherwise picks a scale
+##   slightly above 1 and reports AT-SPI extents in those scaled pixels,
+##   which cannot be placed on the window (`bounds` null). When such a
+##   Chromium is on PATH and exposes an AT-SPI window, the same test checks
+##   that window's bounds; otherwise it prints why that check was not run, and an `xrdb` that
+##   fails stops the session's start with its message;
 ## * `--vnc` serves the session's framebuffer on 127.0.0.1 only: the
 ##   listener is on the loopback address and nowhere else (/proc/net/tcp and
 ##   tcp6), and an RFB client (`rfb_client`) reads the colour of a window
@@ -54,8 +63,11 @@
 ##
 ## Run it with `just test-live-linux` (inside `nix develop`), or
 ## `nim c -r --hints:off tests/live/tsession_linux.nim` after `just
-## build-cli`. Stand-ins: none. A server that cannot start fails the test
-## that needs it with a `GS10-LINUX BLOCKED:` line; nothing here skips.
+## build-cli`. Stand-ins: none; the one injected fault is an `xrdb` that
+## exits 1, which must fail the Xvfb session's start. A server that cannot
+## start fails the test that needs it with a `GS10-LINUX BLOCKED:` line;
+## nothing here skips, apart from the optional Chromium bounds check
+## described above.
 
 when not defined(linux):
   {.error: "tests/live/tsession_linux.nim runs on Linux only".}
@@ -338,6 +350,158 @@ suite "linux-xvfb: a private Xvfb":
       check mustRun(@["--session", "xvfb-a", "app-quit", $pid], env)["exited"].getBool
       stopSession(st, "xvfb-a")
       checkStoppedClean(st, "xvfb-a", tag, rt)
+
+  proc xDisplayEnv(s: JsonNode): StringTableRef =
+    ## The session's X display, with this process's PATH so `xdpyinfo` and
+    ## `xrdb` are the ones the suite's shell provides.
+    result = newStringTable(modeCaseSensitive)
+    result["PATH"] = getEnv("PATH")
+    result["HOME"] = getEnv("HOME", "/tmp")
+    result["DISPLAY"] = s["env"]["DISPLAY"].getStr
+    result["XAUTHORITY"] = s["env"]["XAUTHORITY"].getStr
+
+  proc resolutionLine(text: string): string =
+    for line in text.splitLines:
+      let t = line.strip
+      if t.startsWith("resolution:"):
+        return t[("resolution:".len) .. ^1].strip
+
+  proc xftDpi(text: string): string =
+    for line in text.splitLines:
+      let parts = line.split(':')
+      if parts.len >= 2 and parts[0].strip == "Xft.dpi":
+        return parts[1].strip
+
+  proc chromiumExe(): string =
+    for name in ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"]:
+      result = findExe(name)
+      if result.len > 0: return
+
+  proc collectNodes(n: JsonNode, acc: var seq[JsonNode]) =
+    if n.kind != JObject: return
+    acc.add n
+    let kids = n{"children"}
+    if kids != nil and kids.kind == JArray:
+      for c in kids: collectNodes(c, acc)
+
+  test "test_xvfb_session_reports_96_dpi":
+    ## GTK and a GTK-integrated Chromium take their device scale from the X
+    ## server's DPI and from `Xft.dpi`. Xvfb's default is 100 dpi and sets
+    ## no `Xft.dpi`, so Chromium's scale lands slightly above 1 (a 1280x900
+    ## window is reported near 1223x860) and frame placement cannot match
+    ## those extents to the window.
+    live:
+      let env = callerEnv(st)
+      let s = start("linux-xvfb", st, "xvfb-dpi", @["--width", "1280", "--height", "900"])
+      try:
+        let xenv = xDisplayEnv(s)
+        let info = execCmdEx(quoteShellCommand(["xdpyinfo"]), env = xenv)
+        if info.exitCode != 0: checkpoint info.output
+        check info.exitCode == 0
+        let resolution = resolutionLine(info.output)
+        checkpoint "xdpyinfo " & resolution
+        check resolution == "96x96 dots per inch"
+        let query = execCmdEx(quoteShellCommand(["xrdb", "-query"]), env = xenv)
+        if query.exitCode != 0: checkpoint query.output
+        check query.exitCode == 0
+        let dpi = xftDpi(query.output)
+        checkpoint "Xft.dpi=" & dpi
+        check dpi == "96"
+        # Optional. The DPI assertions above are the defect. A Chromium that
+        # is not installed, or that exposes no AT-SPI window, cannot show
+        # the bounds failure; say so and leave the DPI result standing.
+        let chrome = chromiumExe()
+        if chrome.len == 0:
+          stderr.writeLine("  chromium bounds check skipped: no GTK-integrated Chromium on PATH")
+        elif not s["env"].hasKey("AT_SPI_BUS_ADDRESS") or
+            s["env"]["AT_SPI_BUS_ADDRESS"].getStr.len == 0:
+          stderr.writeLine("  chromium bounds check skipped: the session has no AT-SPI bus")
+        else:
+          let launchedRun = runCli(@["--session", "xvfb-dpi", "app-launch",
+                                     "--wait-window-ms", "20000", "--", chrome,
+                                     "--no-sandbox", "--disable-gpu",
+                                     "--ozone-platform=x11", "--window-size=1280,900",
+                                     "--window-position=0,0", "--no-first-run",
+                                     "--disable-extensions", "about:blank"], env,
+                                   timeoutMs = sessionTimeoutMs)
+          outputs.add launchedRun.stderr
+          let app = envelopeOf(launchedRun)
+          if launchedRun.exit != 0 or not app["ok"].getBool:
+            stderr.writeLine("  chromium bounds check skipped: app-launch exited " &
+                             $launchedRun.exit)
+          else:
+            let pid = app["data"]["app"]["pid"].getInt
+            launched.add pid   # the suite's end stops it should app-quit not
+            let windowsRun = runCli(@["--session", "xvfb-dpi", "windows", "--pid", $pid],
+                                    env, timeoutMs = sessionTimeoutMs)
+            outputs.add windowsRun.stderr
+            let treeRun = runCli(@["--session", "xvfb-dpi", "tree", "--pid", $pid],
+                                 env, timeoutMs = sessionTimeoutMs)
+            outputs.add treeRun.stderr
+            let windows = envelopeOf(windowsRun)
+            let tree = envelopeOf(treeRun)
+            if windowsRun.exit != 0 or treeRun.exit != 0 or
+                not windows["ok"].getBool or not tree["ok"].getBool:
+              stderr.writeLine("  chromium bounds check skipped: the session could not " &
+                               "read Chromium's window or AT-SPI tree")
+            else:
+              let ws = windows["data"]["windows"]
+              var nodes: seq[JsonNode]
+              collectNodes(tree["data"]{"root"}, nodes)
+              var sawWindow = false
+              var placed: JsonNode = nil
+              for n in nodes:
+                if n{"role"}.getStr == "window":
+                  sawWindow = true
+                  if n{"bounds"}.kind == JArray:
+                    let b = n["bounds"]
+                    if placed == nil or b[2].getInt * b[3].getInt >
+                        placed[2].getInt * placed[3].getInt:
+                      placed = b
+              if not sawWindow:
+                stderr.writeLine("  chromium bounds check skipped: Chromium exposed no AT-SPI window")
+              elif ws.len == 0:
+                stderr.writeLine("  chromium bounds check skipped: the session lists no Chromium window")
+              else:
+                # The largest AT-SPI window against the largest X window. A
+                # device scale above 1 makes the extents miss the X window,
+                # and frame placement then leaves bounds null.
+                var xw = ws[0]["bounds"]
+                for w in ws:
+                  let b = w["bounds"]
+                  if b[2].getInt * b[3].getInt > xw[2].getInt * xw[3].getInt: xw = b
+                # No placed window is the defect itself (bounds null): a
+                # failure, not a reason to skip. `check` prints its operands,
+                # and `$` of a nil JsonNode crashes, so it checks a bool.
+                let windowPlaced = placed != nil
+                stderr.writeLine("  chromium bounds: AT-SPI " &
+                                 (if windowPlaced: $placed else: "null") & " X " & $xw)
+                check windowPlaced
+                if windowPlaced:
+                  check placed[2].getInt == xw[2].getInt
+                  check placed[3].getInt == xw[3].getInt
+            check mustRun(@["--session", "xvfb-dpi", "app-quit", $pid], env)["exited"].getBool
+      finally:
+        stopSession(st, "xvfb-dpi")
+
+  test "test_xvfb_session_start_fails_when_xrdb_fails":
+    ## A session whose `Xft.dpi` could not be set does not start (a Chromium
+    ## in it would run above scale 1), and the error carries xrdb's own
+    ## message. The suite's one injected fault: an `xrdb` that exits 1,
+    ## ahead of the real one on PATH.
+    let fake = freshDir("xrdb-fails")
+    writeFile(fake / "xrdb", "#!/bin/sh\necho 'xrdb refused the merge' >&2\nexit 1\n")
+    setFilePermissions(fake / "xrdb", {fpUserRead, fpUserWrite, fpUserExec})
+    let env = runEnv(st, newStringTable(modeCaseSensitive),
+                     {"PATH": fake & ":" & getEnv("PATH")})
+    startedSessions.add (st, "xvfb-noxrdb")   # stopped at the end if it starts
+    let e = failsWith(@["--session-backend", "linux-xvfb", "session-start", "--kind",
+                        "headless", "--name", "xvfb-noxrdb"], env, 5, "session-failed")
+    let msg = e{"message"}.getStr
+    checkpoint "session-start: " & msg
+    check "Xft.dpi" in msg and "xrdb refused the merge" in msg
+    check mustRun(@["session-list"], callerEnv(st))["sessions"].getElems.allIt(
+      it["name"].getStr != "xvfb-noxrdb")
 
 suite "linux-gnome: a private headless GNOME Shell":
   let st = freshDir("sess-gnome")
