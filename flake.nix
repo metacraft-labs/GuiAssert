@@ -97,6 +97,76 @@
           export LIBGL_DRIVERS_PATH=${pkgs.mesa}/lib/dri
           exec ${pkgs.gnome-shell}/bin/gnome-shell "$@"
         '';
+      # One fontconfig file for every shell that sets FONTCONFIG_FILE.
+      # `pkgs.makeFontsConf` copies fontconfig's fonts.conf and then adds the
+      # host's `/etc/fonts/conf.d` and host font directories (`<dir
+      # prefix="xdg">`, `/usr/share/fonts`, the user profile). Generic
+      # families then follow the host: `sans-serif` is DejaVu Sans where the
+      # host says so and another face (Noto Sans, "DejaVu Math TeX Gyre")
+      # where it does not, so ffmpeg `drawtext` that names no font renders
+      # differently per machine. This file lists only the pinned DejaVu fonts
+      # and binds the generic families itself. No host directory, no host
+      # conf.d.
+      #
+      # It keeps the stock rules that host conf.d used to supply. A family
+      # that is not installed (an empty pattern, `Cantarell`, `Adwaita Sans`,
+      # `system-ui`, `Arial`) gets `sans-serif` appended as in fontconfig's
+      # 49-sansserif.conf, so it lands on DejaVu Sans; without that rule
+      # fontconfig falls through to the first face it scanned, "DejaVu Math
+      # TeX Gyre". `mono` is renamed to `monospace` as in the stock fonts.conf.
+      # Rendering defaults are the stock 10-hinting-slight, 10-yes-antialias,
+      # 10-sub-pixel-none and 11-lcdfilter-default (appended, so a client's
+      # own setting still wins); without them GTK and cairo would draw with
+      # full hinting, unlike the hosts the live suites were calibrated on.
+      hermeticFontsConf =
+        pkgs:
+        pkgs.writeText "guiassert-fonts.conf" ''
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+          <fontconfig>
+            <dir>${pkgs.dejavu_fonts}/share/fonts</dir>
+            <match target="pattern">
+              <test qual="any" name="family"><string>mono</string></test>
+              <edit name="family" mode="assign" binding="same"><string>monospace</string></edit>
+            </match>
+            <match target="pattern">
+              <test qual="all" name="family" compare="not_eq"><string>sans-serif</string></test>
+              <test qual="all" name="family" compare="not_eq"><string>serif</string></test>
+              <test qual="all" name="family" compare="not_eq"><string>monospace</string></test>
+              <edit name="family" mode="append_last"><string>sans-serif</string></edit>
+            </match>
+            <alias binding="strong">
+              <family>sans-serif</family>
+              <prefer><family>DejaVu Sans</family></prefer>
+            </alias>
+            <alias binding="strong">
+              <family>Sans</family>
+              <prefer><family>DejaVu Sans</family></prefer>
+            </alias>
+            <alias binding="strong">
+              <family>serif</family>
+              <prefer><family>DejaVu Serif</family></prefer>
+            </alias>
+            <alias binding="strong">
+              <family>Serif</family>
+              <prefer><family>DejaVu Serif</family></prefer>
+            </alias>
+            <alias binding="strong">
+              <family>monospace</family>
+              <prefer><family>DejaVu Sans Mono</family></prefer>
+            </alias>
+            <alias binding="strong">
+              <family>Monospace</family>
+              <prefer><family>DejaVu Sans Mono</family></prefer>
+            </alias>
+            <match target="pattern">
+              <edit name="hintstyle" mode="append"><const>hintslight</const></edit>
+              <edit name="antialias" mode="append"><bool>true</bool></edit>
+              <edit name="rgba" mode="append"><const>none</const></edit>
+              <edit name="lcdfilter" mode="append"><const>lcddefault</const></edit>
+            </match>
+          </fontconfig>
+        '';
     in
     {
       # The `guiassert` program, built twice from one main (spec §3.4, §9.2):
@@ -338,7 +408,7 @@
                   pkgs.ffmpeg
                 ];
                 # Only the label is drawn with a font; the package needs none.
-                FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+                FONTCONFIG_FILE = hermeticFontsConf pkgs;
               }
               ''
                 export HOME="$TMPDIR"
@@ -445,7 +515,7 @@
                   pkgs.pkg-config
                 ];
                 buildInputs = [ pkgs.gtk3 ];
-                FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+                FONTCONFIG_FILE = hermeticFontsConf pkgs;
               }
               ''
                 export HOME="$TMPDIR"
@@ -542,7 +612,7 @@
                   pkgs.pkg-config
                 ];
                 buildInputs = [ pkgs.gtk3 ];
-                FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+                FONTCONFIG_FILE = hermeticFontsConf pkgs;
               }
               ''
                 export HOME="$TMPDIR"
@@ -727,10 +797,11 @@
             src = nimble-src;
             nimFlags = [ "--define:git_revision_override=v0.24.1" ];
           });
-          # A minimal fontconfig config exposing DejaVu so ffmpeg's `drawtext`
-          # filter (used by the vision e2e fixtures to render window/label text
-          # for OCR) resolves a default font with zero host setup.
-          fontsConf = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+          # The shared hermetic fontconfig (`hermeticFontsConf`): DejaVu only,
+          # generic families bound to DejaVu, no host directory and no host
+          # conf.d. ffmpeg `drawtext` then resolves a default font with zero
+          # host setup, and the same file on every machine.
+          fontsConf = hermeticFontsConf pkgs;
 
           # Linux only. The headless sway target (compositor, pointer and key
           # injection, frame capture, IPC readback) and the session stack that
@@ -827,6 +898,10 @@
                 # vision tests require, while avoiding the ffmpeg-full/kvazaar
                 # ctest failure that breaks `nix develop` on aarch64-darwin.
                 devFfmpeg
+                # fc-match / fc-conflist. ffmpeg links fontconfig but does not
+                # put those tools on PATH; the dev-shell fontconfig check needs
+                # the pinned ones, not the host's.
+                fontconfig.bin
                 # tesseract 5.x with the default (English-included) traineddata.
                 tesseract
                 # libpcre for Nim's std/re module, should any suite pull it in.
@@ -864,7 +939,8 @@
               export FFMPEG="$FFMPEG_BIN"
               export FFPROBE="${devFfmpeg}/bin/ffprobe"
               export TESSERACT_BIN="${pkgs.tesseract}/bin/tesseract"
-              # Let ffmpeg's drawtext find a font via fontconfig.
+              # ffmpeg drawtext resolves generic families through this file
+              # (DejaVu only; the host's /etc/fonts is not consulted).
               export FONTCONFIG_FILE="${fontsConf}"
               export PATH="${devFfmpeg}/bin:${pkgs.tesseract}/bin:$PATH"
             ''
