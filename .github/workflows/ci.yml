@@ -83,11 +83,11 @@ jobs:
     timeout-minutes: 90
     steps:
       - &checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - &mainline
         name: Workflow triggers name the mainline
-        uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@dev
+        uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@24155c68b2084a6fc60767c203e3d1d8505198ca
         with:
           mainline: dev
 
@@ -97,7 +97,7 @@ jobs:
       # setup-nix already configures the metacraft-labs cache as a substituter
       # (its `substituters` default), so no separate cachix step is needed.
       - &setup-nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b
 
       - &lint
         name: Lint
@@ -133,7 +133,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-logs-${{ join(matrix.runner, '-') }}
           path: test-logs/
@@ -191,7 +191,7 @@ jobs:
       - *test-core
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-logs-linux-arm64
           path: test-logs/
@@ -258,7 +258,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-logs-live-linux-x64
           path: test-logs/
@@ -280,7 +280,7 @@ jobs:
       - *live-parity
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-logs-live-linux-arm64
           path: test-logs/
@@ -302,7 +302,7 @@ jobs:
     # A cold run downloads the pinned toolchain (about 400 MB) first.
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Provision toolchain (pinned, SHA-256 verified)
         shell: pwsh
@@ -327,7 +327,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-logs-${{ join(matrix.runner, '-') }}
           path: test-logs/
