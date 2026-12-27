@@ -74,7 +74,10 @@ jobs:
       fail-fast: false
       matrix:
         runner:
-          # `ephemeral`: this job reads the artifact-store secrets.
+          # The S3 mirror step's environment holds the artifact-store keys
+          # only for a push to dev or stable, never for a pull request. On a
+          # push the Linux leg holds them on an ephemeral runner and the macOS
+          # leg on a persistent one.
           - [self-hosted, linux, x64, ephemeral]
           - [self-hosted, macos, arm64]
     runs-on: ${{ matrix.runner }}
@@ -148,14 +151,15 @@ jobs:
           MCL_S3_ARTIFACTS_ENDPOINT: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           MCL_S3_ARTIFACTS_BUCKET: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           MCL_S3_ARTIFACTS_REGION: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          # Empty for a pull request: only a push puts the keys in this step.
+          AWS_ACCESS_KEY_ID: ${{ github.event_name != 'pull_request' && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ github.event_name != 'pull_request' && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
           AWS_EC2_METADATA_DISABLED: "true"
           S3_OBJECT_PREFIX: test-logs/${{ github.run_id }}/${{ join(matrix.runner, '-') }}
         run: |
           set -u
           if [[ -z "${AWS_ACCESS_KEY_ID:-}" || -z "${MCL_S3_ARTIFACTS_ENDPOINT:-}" ]]; then
-            echo "S3 artifact store not configured for this repo; skipping mirror."
+            echo "No S3 artifact-store keys for this run (a pull request, or none configured); skipping mirror."
             exit 0
           fi
           nix shell nixpkgs#awscli2 -c \
