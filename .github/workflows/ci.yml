@@ -66,6 +66,7 @@ concurrency:
 
 jobs:
   nix:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Nix (${{ join(matrix.runner, '-') }})
     strategy:
       fail-fast: false
@@ -168,6 +169,7 @@ jobs:
   # own because the suites take minutes each; every step runs even when an
   # earlier one failed, so one red suite does not hide the others.
   linux-live:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Linux live (${{ join(matrix.runner, '-') }})
     strategy:
       fail-fast: false
@@ -224,6 +226,7 @@ jobs:
           retention-days: 1
 
   windows:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: Windows core and contract (${{ join(matrix.runner, '-') }})
     # Not a required check: Windows runner capacity is scarce, and this job
     # may queue or be cancelled by a newer push before it starts.
