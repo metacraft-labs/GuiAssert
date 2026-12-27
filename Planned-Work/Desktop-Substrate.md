@@ -1276,11 +1276,12 @@ path>` and the grant click-path, so a missing grant cannot pass as green.
 
 ## 10. CI
 
-GuiAssert's workflows run on the organization's self-hosted runner classes:
-the three Nix-capable legs `[self-hosted, linux, x64]`,
-`[self-hosted, linux, arm64]` and `[self-hosted, macos, arm64]` inside
-`nix develop`, and a Windows job on
-`[self-hosted, windows, x64, dev-env-ready]` with the non-Nix toolchain that is
+GuiAssert's workflows run three Nix-capable legs inside `nix develop`: Linux x64
+on `[self-hosted, linux, x64]` (with `ephemeral` for the job that reads the
+artifact-store secrets), macOS on `[self-hosted, macos, arm64]`, and Linux arm64
+on the GitHub-hosted `ubuntu-24.04-arm` while the repository is public, in jobs
+of their own that name no secret. A Windows job runs on
+`[self-hosted, windows, x64, ephemeral]` with the non-Nix toolchain that is
 defined but not a required check (Windows capacity is scarce; the job may
 queue). Windows arm64 is a documented omission until the Windows backends are
 measured on it (GS11); the workflow says so in a comment. No workflow runs on the
