@@ -5,8 +5,8 @@
 ## GUIASSERT_FIXTURE_DELAY_MS makes a verb slow enough to cancel, time out or
 ## overlap, which no real backend can be made to do on demand.
 
-import std/[json, os, osproc, sequtils, sets, strtabs, strutils, tables, unittest,
-            times, monotimes]
+import std/[json, os, osproc, sequtils, sets, streams, strtabs, strutils, tables,
+            unittest, times, monotimes]
 
 when defined(posix):
   import std/posix
@@ -454,12 +454,169 @@ suite "serve protocol":
     discard d.readUntilShutdown()
     check d.finish() == 0
     # The daemon's own --timeout-ms still applies when the request has none.
-    var d2 = startServe(@["serve", "--timeout-ms", "15000"], env)
-    d2.send(runReq("n2", @["version"]))
-    check d2.resultFor("n2", 10_000).msg["exit"].getInt == 0
+    # The work lasts longer than the default, so ignoring the default would
+    # let the request finish with exit 0.
+    let envSlow = fixtureEnv(st, {"GUIASSERT_FIXTURE_DELAY_MS": "displays:2500"})
+    var d2 = startServe(@["serve", "--timeout-ms", "800"], envSlow)
+    let start2 = getMonoTime()
+    d2.send(runReq("n2", @["displays"]))
+    let m2 = d2.resultFor("n2", 8_000).msg
+    check msUntil(start2) < 5000
+    check m2["exit"].getInt == 7
+    check m2["envelope"]["error"]["reason"].getStr == "deadline"
     d2.closeInput()
     discard d2.readUntilShutdown()
     check d2.finish() == 0
+
+  test "test_serve_timeout_ms_above_cli_limit_is_refused":
+    # timeoutMs uses the same 1..86400000 range as --timeout-ms. A value
+    # that overflows the deadline clock is exit 2, and the daemon stays up.
+    let st = freshDir("to-hi")
+    let env = fixtureEnv(st)
+    var d = startServe(@["serve"], env)
+    let start = getMonoTime()
+    d.send(%*{"v": 1, "id": "big", "op": "run", "argv": ["version"],
+              "timeoutMs": 10_000_000_000_000'i64})
+    let (big, _) = d.resultFor("big", 5_000)
+    check msUntil(start) < 4000
+    check big["exit"].getInt == 2
+    check big["envelope"]["ok"].getBool == false
+    if not big["envelope"]["ok"].getBool:
+      check big["envelope"]["error"]["reason"].getStr == "invalid-value"
+    d.send(%*{"v": 1, "id": "hi", "op": "run", "argv": ["displays"],
+              "timeoutMs": 86_400_001})
+    let (hi, _) = d.resultFor("hi", 5_000)
+    check hi["exit"].getInt == 2
+    # Other integers a request can carry stay inside JSON's 53-bit range
+    # and do not take the daemon down.
+    d.send("{\"v\":1,\"id\":\"hv\",\"op\":\"hello\",\"contract\":[10000000000000]}")
+    check d.resultFor("hv", 5_000).msg["exit"].getInt == 2
+    d.send(runReq("alive", @["version"]))
+    check d.resultFor("alive", 5_000).msg["exit"].getInt == 0
+    check msUntil(start) < 12_000
+    d.closeInput()
+    discard d.readUntilShutdown()
+    check d.finish() == 0
+
+  test "test_serve_timeout_ms_conflict_while_queued":
+    # timeoutMs plus --timeout-ms in argv is conflicting-arguments even
+    # when the request waits behind another of its session. The conflict
+    # is decided on arrival, so the queue wait cannot turn it into a
+    # deadline.
+    let st = freshDir("q-dup")
+    let env = fixtureEnv(st, {"GUIASSERT_FIXTURE_DELAY_MS": "displays:4000"})
+    var d = startServe(@["serve"], env)
+    let start = getMonoTime()
+    d.send(runReq("slow", @["displays"]))
+    d.send(%*{"v": 1, "id": "dup", "op": "run",
+              "argv": ["--timeout-ms", "100", "windows"], "timeoutMs": 800})
+    let got = d.resultsForTimed(["slow", "dup"], start, 12_000)
+    check got.msgs["dup"]["exit"].getInt == 2
+    check got.msgs["dup"]["envelope"]["error"]["reason"].getStr ==
+      "conflicting-arguments"
+    check got.atMs["dup"] < 2500
+    check got.msgs["slow"]["exit"].getInt == 0
+    check msUntil(start) < 10_000
+    d.closeInput()
+    discard d.readUntilShutdown()
+    check d.finish() == 0
+
+  test "test_serve_queued_timeout_expires_during_request_stream":
+    # A queued timeoutMs is answered when it runs out even if the main
+    # thread is still handling a long burst of later requests.
+    let st = freshDir("q-stream")
+    let env = fixtureEnv(st, {"GUIASSERT_FIXTURE_DELAY_MS": "displays:20000"})
+    var d = startServe(@["serve"], env)
+    const burst = 200_000
+    d.send(runReq("slow", @["displays"]))
+    d.send(%*{"v": 1, "id": "queued", "op": "run", "argv": ["windows"],
+              "timeoutMs": 400})
+    var blob = newStringOfCap(burst * 56)
+    for i in 0 ..< burst:
+      blob.add "{\"v\":1,\"id\":\"h" & $i & "\",\"op\":\"hello\",\"contract\":[1]}\n"
+    d.p.inputStream.write(blob)
+    d.p.inputStream.flush()
+    # Leave stdout unread past the queued limit so a daemon that expires
+    # only when idle cannot answer until this burst has been drained.
+    sleep(2000)
+    let start = getMonoTime()
+    var queued: JsonNode
+    var hellos = 0
+    var hellosWhenQueued = -1
+    var sawSlow = false
+    while queued.isNil or hellos < burst:
+      let left = 90_000 - int(msUntil(start))
+      doAssert left > 0, "queued timeout or hello burst did not finish in time"
+      let line = d.recvRaw(left)
+      if "\"type\":\"result\"" notin line: continue
+      if "\"id\":\"queued\"" in line:
+        queued = parseJson(line)
+        hellosWhenQueued = hellos
+      elif "\"id\":\"h" in line:
+        inc hellos
+      elif "\"id\":\"slow\"" in line:
+        sawSlow = true
+    check queued["exit"].getInt == 7
+    check queued["envelope"]["error"]["reason"].getStr == "deadline"
+    # The burst is still in flight when the queued limit is answered.
+    check hellosWhenQueued >= 0 and hellosWhenQueued < burst
+    check hellos == burst
+    check msUntil(start) < 90_000
+    if not sawSlow:
+      d.send(%*{"v": 1, "id": "cs", "op": "cancel", "target": "slow"})
+      discard d.resultsFor(["slow", "cs"], 10_000)
+    d.closeInput()
+    discard d.readUntilShutdown()
+    check d.finish() == 0
+
+  when defined(posix):
+    test "test_serve_timeout_ms_counts_from_arrival_while_main_busy":
+      # The reader stamps arrival. A request that waits while the main
+      # thread stops a closed connection's owner session still uses that
+      # arrival time, so a short timeoutMs expires instead of starting
+      # afterwards with a fresh limit.
+      let st = freshDir("arr-busy")
+      setFilePermissions(st, {fpUserRead, fpUserWrite, fpUserExec})
+      let env = fixtureEnv(st, {"GUIASSERT_FIXTURE_DELAY_MS": "session-stop:3000"})
+      var d = startServe(@["serve", "--listen", "unix:"], env)
+      let path = st / "serve.sock"
+      proc connectTo(p: string): cint =
+        result = cint(socket(AF_UNIX, SOCK_STREAM, 0))
+        var sa: Sockaddr_un
+        sa.sun_family = TSa_Family(AF_UNIX)
+        for i, ch in p: sa.sun_path[i] = ch
+        doAssert connect(SocketHandle(result), cast[ptr SockAddr](addr sa),
+                         SockLen(sizeof(sa))) == 0, "connect failed"
+      proc sendLine(fd: cint, s: string) =
+        let data = s & "\n"
+        doAssert posix.write(fd, unsafeAddr data[0], data.len) == data.len
+      let c1 = connectTo(path)
+      var r1 = initSocketReader(c1)
+      check parseJson(r1.readLine(10_000))["type"].getStr == "ready"
+      sendLine(c1, $runReq("own", @["session-start", "--kind", "headless",
+                                    "--name", "busyown", "--lifetime", "owner"]))
+      check parseJson(r1.readLine(10_000))["exit"].getInt == 0
+      let c2 = connectTo(path)
+      var r2 = initSocketReader(c2)
+      check parseJson(r2.readLine(10_000))["type"].getStr == "ready"
+      let start = getMonoTime()
+      discard posix.close(c1)
+      sleep(400)
+      sendLine(c2, $(%*{"v": 1, "id": "fast", "op": "run", "argv": ["version"],
+                        "timeoutMs": 600}))
+      let fast = parseJson(r2.readLine(8_000))
+      check msUntil(start) < 7000
+      check fast["id"].getStr == "fast"
+      check fast["exit"].getInt == 7
+      if fast["exit"].getInt != 0:
+        check fast["envelope"]["error"]["reason"].getStr == "deadline"
+      sendLine(c2, $(%*{"v": 1, "id": "alive", "op": "run", "argv": ["version"]}))
+      check parseJson(r2.readLine(5_000))["exit"].getInt == 0
+      sendLine(c2, $(%*{"v": 1, "id": "bye", "op": "shutdown"}))
+      check parseJson(r2.readLine(5_000))["id"].getStr == "bye"
+      check parseJson(r2.readLine(5_000))["type"].getStr == "shutdown"
+      discard posix.close(c2)
+      check d.finish() == 0
 
   test "test_serve_timeout_ms_and_argv_timeout_ms_conflict":
     # timeoutMs and --timeout-ms in the argv are the same limit given twice.
