@@ -110,6 +110,7 @@ type
     argv: seq[string]
     stdin: string     ## the request's `stdin`
     hasStdin: bool
+    timeoutMs: Option[int]  ## the request's `timeoutMs`, beside argv
     env: seq[(string, string)]
     defaults: seq[(string, string)]
     cwd, selfExe, owner, reqId: string
@@ -142,6 +143,7 @@ type
     argv: seq[string]
     stdin: string     ## the request's `stdin` key (spec §8.3)
     hasStdin: bool
+    timeoutMs: Option[int]  ## the request's `timeoutMs`, counted from arrival
     key: string       ## "" = may run alongside anything
     state: ReqState
     token: CancelToken
@@ -278,7 +280,8 @@ proc workerMain(a: WorkerArg) {.thread.} =
         text = $(%*{"error": "event data could not be serialized"})
       sendMsg(chan, Msg(kind: mkEvent, conn: conn, reqId: reqId, event: event,
                       text: text)),
-    owner: some(a.owner), defaults: defaults, nested: true)
+    owner: some(a.owner), defaults: defaults, nested: true,
+    requestTimeoutMs: a.timeoutMs)
   # The backend interfaces are objects of closures, whose types carry no
   # gcsafe annotation, so the compiler cannot prove the call GC-safe. It is:
   # the library holds no global state, and everything this thread touches
@@ -500,8 +503,8 @@ proc startRequest(d: var Daemon, r: Request) =
   r.state = rsRunning
   r.thread = createShared(Thread[WorkerArg])
   createThread(r.thread[], workerMain, WorkerArg(
-    argv: r.argv, stdin: r.stdin, hasStdin: r.hasStdin, env: env,
-    defaults: defaults, cwd: d.ctx.cwd,
+    argv: r.argv, stdin: r.stdin, hasStdin: r.hasStdin, timeoutMs: r.timeoutMs,
+    env: env, defaults: defaults, cwd: d.ctx.cwd,
     selfExe: d.ctx.selfExe, owner: "serve:" & $getCurrentProcessId() & ":" & $r.conn,
     reqId: r.id, conn: r.conn, token: r.token, chan: d.chan))
 
@@ -516,11 +519,34 @@ proc schedule(d: var Daemon) =
       if r.key.len > 0: busy.incl r.key
   for r in d.queue:
     if r.state != rsQueued: continue
+    if r.token.expired: continue
     if r.key.len > 0 and r.key in busy: continue
     if r.key.len > 0: busy.incl r.key   # later ones of this key wait for it
     if running >= d.opts.maxConcurrency: break
     d.startRequest(r)
     inc running
+
+proc timeoutEnvelope(argv: seq[string]): JsonNode =
+  ## The same timeout envelope a running request answers when its deadline
+  ## expires (exit 7 / `deadline`).
+  var verb = findVerbToken(argv)
+  try: verb = parseInvocation(argv).verb
+  except CatchableError: discard
+  failureEnvelope(verb, deadlineError())
+
+proc expireQueued(d: var Daemon) =
+  ## Answer every queued request whose `timeoutMs` has run out. It never
+  ## starts; later requests of its session are free to run.
+  var expired: seq[Request]
+  for r in d.queue:
+    if r.state == rsQueued and r.token.expired:
+      expired.add r
+  for r in expired:
+    if r.conn notin d.conns: continue
+    let c = d.conns[r.conn]
+    if r.id notin c.inflight: continue
+    d.writeEnvelopeResult(c, r.id, timeoutEnvelope(r.argv))
+    d.finishRequest(r)
 
 proc cancelRequest(d: var Daemon, r: Request, reason: CancelReason) =
   ## Cancel one request: a queued one answers at once, a running one at its
@@ -619,14 +645,18 @@ proc handleRun(d: var Daemon, c: Conn, id: string, n: JsonNode) =
     if a.kind != JString:
       raise newException(JsonShapeError, "request.argv[" & $i & "]: expected a string")
     argv.add a.getStr
+  var timeoutMs = none(int)
   if n.hasKey("timeoutMs"):
     let t = readInt(n, "timeoutMs", "request")
     if t < 1: raise newException(JsonShapeError, "request.timeoutMs: must be positive")
-    argv.add @["--timeout-ms", $t]
+    timeoutMs = some(t)
   let hasStdin = n.hasKey("stdin")
   let input = if hasStdin: readStr(n, "stdin", "request") else: ""
   let r = Request(id: id, conn: c.id, argv: argv, key: d.requestKey(argv),
-                  token: newCancelToken(), stdin: input, hasStdin: hasStdin)
+                  token: newCancelToken(), stdin: input, hasStdin: hasStdin,
+                  timeoutMs: timeoutMs)
+  if timeoutMs.isSome:
+    r.token.setDeadline(timeoutMs.get)
   if d.shuttingDown:
     d.writeEnvelopeResult(c, id, cancelledEnvelope(argv, crShutdown))
     free(r.token)
@@ -996,9 +1026,12 @@ proc serveMain*(argv: seq[string], ctx: RunContext, processToken: CancelToken): 
       continue
     d.finishClosedConns()
     if not d.shuttingDown:
+      d.expireQueued()
       d.schedule()
       d.startProbe()
-    elif d.drain: d.schedule()
+    elif d.drain:
+      d.expireQueued()
+      d.schedule()
     # A probe round still running finishes first: its thread is joined, and
     # the owner sessions it reads are then stopped by `finishShutdown`.
     if d.shuttingDown and d.inflightCount == 0 and d.prober == nil:
