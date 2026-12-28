@@ -49,6 +49,9 @@ type
       ## True when the caller handed over input explicitly (a serve request's
       ## `stdin` key), so a verb that reads none of it is refused rather than
       ## the input silently dropped.
+    requestTimeoutMs*: Option[int]
+      ## A serve request's `timeoutMs`, carried beside argv. Counted from
+      ## the request's arrival; `none` when the request did not give one.
 
   Outcome* = object
     ## The result of one invocation: the exit code, the one stdout line, the

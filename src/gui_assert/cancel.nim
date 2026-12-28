@@ -44,13 +44,19 @@ proc free*(t: CancelToken) =
   ## Release a token created by `newCancelToken`.
   if t != nil: deallocShared(t)
 
+proc setDeadlineAt*(t: CancelToken, deadlineNs: int64) =
+  ## Make the token expire at `deadlineNs` on the monotonic clock. A later
+  ## call can only bring the deadline forward, never push it back, so two
+  ## deadlines (a request's and a daemon's) compose to the earlier one.
+  if deadlineNs <= 0: return
+  let cur = t.deadlineNs.load
+  if cur == 0 or deadlineNs < cur: t.deadlineNs.store(deadlineNs)
+
 proc setDeadline*(t: CancelToken, timeoutMs: int) =
   ## Make the token expire `timeoutMs` milliseconds from now. A later call
   ## can only bring the deadline forward, never push it back, so two
   ## deadlines (a request's and a daemon's) compose to the earlier one.
-  let d = nowNs() + int64(timeoutMs) * 1_000_000
-  let cur = t.deadlineNs.load
-  if cur == 0 or d < cur: t.deadlineNs.store(d)
+  t.setDeadlineAt(nowNs() + int64(timeoutMs) * 1_000_000)
 
 proc cancel*(t: CancelToken, reason: CancelReason) =
   ## Cancel the token. The first reason wins; later calls change nothing.

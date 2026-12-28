@@ -16,7 +16,9 @@ import ./[args, context, registry, verbs]
 proc runInvocation*(argv: seq[string], ctx: RunContext): Outcome =
   ## Parse and run one invocation and return its exit code and envelope
   ## line. `ctx.token` carries cancellation and receives the `--timeout-ms`
-  ## deadline.
+  ## deadline. A serve request's `timeoutMs` is already on the token from
+  ## arrival; `setDeadline` only brings a deadline forward, so that earlier
+  ## instant stays.
   var verb = findVerbToken(argv)
   var envelope: JsonNode
   var feature = ""   # the verb's feature, once the invocation parsed

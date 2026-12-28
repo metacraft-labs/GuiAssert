@@ -375,9 +375,17 @@ proc newFixtureSession*(cfg: FixtureConfig): SessionBackend =
       cfg.saveDesktop(session, d)
       var envJson = newJObject()
       for k, v in effective: envJson[k] = %v
+      var argvJson = newJArray()
+      case spec.kind
+      of lkArgv:
+        for a in spec.argv: argvJson.add %a
+      of lkAppPath:
+        argvJson.add %spec.appPath
+      of lkBundleId:
+        discard
       writeRecord(cfg.fixtureDir / "launches" / ($pid & ".json"), launchSchema,
                   %*{"session": session, "pid": pid, "env": envJson,
-                     "envUnset": effectiveUnset})
+                     "envUnset": effectiveUnset, "argv": argvJson})
       result = LaunchReport(app: app, window: win)
     if result.window.isNone and spec.waitWindowMs.isSome:
       # The application runs but opens no window: wait out --wait-window-ms
