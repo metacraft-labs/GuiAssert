@@ -1090,12 +1090,16 @@ On start the daemon writes one line before reading anything:
 - `op: "run"`: `argv` is exactly a CLI invocation without the program name. It
   is parsed by the same parser and executed by the same code as the CLI, so the
   envelope is **byte-identical** to the CLI's stdout line for the same argv and
-  state. `timeoutMs` is the request's time limit, counted from its arrival at
-  the daemon (including time spent queued). It is carried beside `argv` and is
-  never appended to it, so a pass-through program receives exactly the
-  arguments the client sent. Giving both `timeoutMs` and `--timeout-ms` in
-  `argv` (as a global flag, not after `--`) is exit 2 /
-  `conflicting-arguments` (`--timeout-ms is given more than once`). A daemon
+  state. `timeoutMs` is the request's time limit, an integer in
+  `1..86400000` like `--timeout-ms`; any other value is exit 2 /
+  `invalid-value`. It is counted from the request's arrival at the daemon
+  (including time spent queued, and time the main thread is busy with
+  another connection). It is carried beside `argv` and is never appended to
+  it, so a pass-through program receives exactly the arguments the client
+  sent. Giving both `timeoutMs` and `--timeout-ms` in `argv` (as a global
+  flag, not after `--`) is exit 2 / `conflicting-arguments`
+  (`--timeout-ms is given more than once`), decided when the request
+  arrives even if it would otherwise wait in the queue. A daemon
   `--timeout-ms` default still applies when the request has no `timeoutMs`,
   counted from when a worker starts the request, as on the one-shot CLI.
   `stdin` (optional, a
@@ -1164,8 +1168,9 @@ The `cancel` result says `{"target": id, "state": "cancelled"|"already-finished"
 an unknown target is exit 3. A request whose `timeoutMs` expires behaves as
 cancelled but answers `exit 7` / `deadline`. A queued request whose limit
 runs out is answered then, with that same timeout, exactly once, and never
-starts; later requests of its session go on. A request that starts after
-waiting has only the rest of its time.
+starts; later requests of its session go on. That answer is not postponed
+by a stream of later requests. A request that starts after waiting has
+only the rest of its time.
 
 ### 8.7 Shutdown
 

@@ -70,6 +70,7 @@ type
     event: string
     exit: int
     fd: int           ## mkConnected: the accepted socket
+    arrivedNs: int64  ## mkLine: monotonic time the reader finished the line
 
   # A string that lives in the shared heap, owned by whoever holds it. The
   # channel carries these, never a GC string: under ORC, a receiver that
@@ -89,6 +90,7 @@ type
     event: SharedStr
     exit: int
     fd: int
+    arrivedNs: int64
 
   # A message queue that lives in the C runtime's heap: a message's strings and
   # its queue node are allocated with malloc and freed with free, which are
@@ -144,6 +146,7 @@ type
     stdin: string     ## the request's `stdin` key (spec §8.3)
     hasStdin: bool
     timeoutMs: Option[int]  ## the request's `timeoutMs`, counted from arrival
+    deadlineNs: int64 ## monotonic deadline from arrival; 0 = none
     key: string       ## "" = may run alongside anything
     state: ReqState
     token: CancelToken
@@ -185,6 +188,7 @@ type
     cancelledOnShutdown: int
     prober: ptr Thread[ProbeArg]  ## nil while no probe round runs
     lastProbeNs: int64
+    nextExpireNs: int64  ## earliest queued `timeoutMs` deadline; 0 = none
 
 # ---------------------------------------------------------------------------
 # Threads
@@ -213,7 +217,7 @@ proc takeShared(x: var SharedStr): string =
 proc toWire(m: Msg): WireMsg =
   WireMsg(kind: m.kind, conn: m.conn, text: toShared(m.text),
           reqId: toShared(m.reqId), event: toShared(m.event),
-          exit: m.exit, fd: m.fd)
+          exit: m.exit, fd: m.fd, arrivedNs: m.arrivedNs)
 
 proc fromWire(w: WireMsg): Msg =
   var text = w.text
@@ -221,7 +225,7 @@ proc fromWire(w: WireMsg): Msg =
   var event = w.event
   Msg(kind: w.kind, conn: w.conn, text: takeShared(text),
       reqId: takeShared(reqId), event: takeShared(event),
-      exit: w.exit, fd: w.fd)
+      exit: w.exit, fd: w.fd, arrivedNs: w.arrivedNs)
 
 proc enqueue(c: Chan, w: WireMsg) =
   ## Append `w` to the queue. Any thread may call this.
@@ -337,7 +341,8 @@ proc readerMain(a: ReaderArg) {.thread.} =
       let c = buf[i]
       if c == '\n':
         if not discarding:
-          sendMsg(a.chan, Msg(kind: mkLine, conn: a.conn, text: line))
+          sendMsg(a.chan, Msg(kind: mkLine, conn: a.conn, text: line,
+                              arrivedNs: monoNowNs()))
         line.setLen(0)
         discarding = false
       elif not discarding:
@@ -347,7 +352,8 @@ proc readerMain(a: ReaderArg) {.thread.} =
           line.setLen(0)
           discarding = true
   if line.len > 0 and not discarding:
-    sendMsg(a.chan, Msg(kind: mkLine, conn: a.conn, text: line))
+    sendMsg(a.chan, Msg(kind: mkLine, conn: a.conn, text: line,
+                        arrivedNs: monoNowNs()))
   sendMsg(a.chan, Msg(kind: mkEof, conn: a.conn))
 
 when defined(posix):
@@ -474,6 +480,13 @@ proc cancelledEnvelope(argv: seq[string], reason: CancelReason): JsonNode =
   except CatchableError: discard
   failureEnvelope(verb, cancelledError(reason))
 
+proc recomputeNextExpire(d: var Daemon) =
+  d.nextExpireNs = 0
+  for q in d.queue:
+    if q.state == rsQueued and q.deadlineNs != 0 and
+        (d.nextExpireNs == 0 or q.deadlineNs < d.nextExpireNs):
+      d.nextExpireNs = q.deadlineNs
+
 proc finishRequest(d: var Daemon, r: Request) =
   let c = d.conns[r.conn]
   c.inflight.del r.id
@@ -488,6 +501,8 @@ proc finishRequest(d: var Daemon, r: Request) =
     if d.queue[i] == r:
       d.queue.delete(i)
       break
+  if r.deadlineNs != 0:
+    d.recomputeNextExpire()
   if r.thread != nil:
     joinThread(r.thread[])
     freeShared(r.thread)
@@ -524,6 +539,7 @@ proc schedule(d: var Daemon) =
     if r.key.len > 0: busy.incl r.key   # later ones of this key wait for it
     if running >= d.opts.maxConcurrency: break
     d.startRequest(r)
+    if r.deadlineNs != 0: d.recomputeNextExpire()
     inc running
 
 proc timeoutEnvelope(argv: seq[string]): JsonNode =
@@ -547,6 +563,13 @@ proc expireQueued(d: var Daemon) =
     if r.id notin c.inflight: continue
     d.writeEnvelopeResult(c, r.id, timeoutEnvelope(r.argv))
     d.finishRequest(r)
+
+proc expireQueuedIfDue(d: var Daemon) =
+  ## Expire queued requests when the earliest deadline has passed. A long
+  ## queue is not scanned for every message.
+  if d.nextExpireNs == 0 or monoNowNs() < d.nextExpireNs: return
+  d.expireQueued()
+  d.schedule()
 
 proc cancelRequest(d: var Daemon, r: Request, reason: CancelReason) =
   ## Cancel one request: a queued one answers at once, a running one at its
@@ -638,7 +661,12 @@ proc handleProbed(d: var Daemon, m: Msg) =
     c.ownerStates[m.reqId] = state
     d.writeSessionState(c, s)
 
-proc handleRun(d: var Daemon, c: Conn, id: string, n: JsonNode) =
+proc requestVerb(argv: seq[string]): string =
+  result = findVerbToken(argv)
+  try: result = parseInvocation(argv).verb
+  except CatchableError: discard
+
+proc handleRun(d: var Daemon, c: Conn, id: string, n: JsonNode, arrivedNs: int64) =
   expectObject(n, "request", ["v", "id", "op", "argv"], ["timeoutMs", "stdin"])
   var argv: seq[string]
   for i, a in readArray(n, "argv", "request"):
@@ -649,20 +677,36 @@ proc handleRun(d: var Daemon, c: Conn, id: string, n: JsonNode) =
   if n.hasKey("timeoutMs"):
     let t = readInt(n, "timeoutMs", "request")
     if t < 1: raise newException(JsonShapeError, "request.timeoutMs: must be positive")
+    if t > 86_400_000:
+      d.writeEnvelopeResult(c, id, failureEnvelope(requestVerb(argv),
+        badArgs("invalid-value", "timeoutMs: " & $t & " is outside 1..86400000")))
+      return
     timeoutMs = some(t)
+  if timeoutMs.isSome:
+    try:
+      if "timeout-ms" in parseInvocation(argv).globals:
+        d.writeEnvelopeResult(c, id, failureEnvelope(requestVerb(argv),
+          badArgs("conflicting-arguments", "--timeout-ms is given more than once")))
+        return
+    except CatchableError:
+      discard
   let hasStdin = n.hasKey("stdin")
   let input = if hasStdin: readStr(n, "stdin", "request") else: ""
+  let arrived = if arrivedNs > 0: arrivedNs else: monoNowNs()
   let r = Request(id: id, conn: c.id, argv: argv, key: d.requestKey(argv),
                   token: newCancelToken(), stdin: input, hasStdin: hasStdin,
                   timeoutMs: timeoutMs)
   if timeoutMs.isSome:
-    r.token.setDeadline(timeoutMs.get)
+    r.deadlineNs = arrived + int64(timeoutMs.get) * 1_000_000
+    r.token.setDeadlineAt(r.deadlineNs)
   if d.shuttingDown:
     d.writeEnvelopeResult(c, id, cancelledEnvelope(argv, crShutdown))
     free(r.token)
     return
   c.inflight[id] = r
   d.queue.add r
+  if r.deadlineNs != 0 and (d.nextExpireNs == 0 or r.deadlineNs < d.nextExpireNs):
+    d.nextExpireNs = r.deadlineNs
 
 proc handleHello(d: var Daemon, c: Conn, id: string, n: JsonNode) =
   expectObject(n, "request", ["v", "id", "op", "contract"])
@@ -670,7 +714,10 @@ proc handleHello(d: var Daemon, c: Conn, id: string, n: JsonNode) =
   for i, m in readArray(n, "contract", "request"):
     if m.kind != JInt:
       raise newException(JsonShapeError, "request.contract[" & $i & "]: expected an integer")
-    majors.add m.getInt
+    let b = m.getBiggestInt
+    if b > maxSafeInteger or b < -maxSafeInteger:
+      raise newException(JsonShapeError, "request.contract[" & $i & "]: integer out of range")
+    majors.add int(b)
   if contractMajor in majors:
     d.writeEnvelopeResult(c, id, successEnvelope("hello",
       %*{"contract": contractJson(), "accepted": true}))
@@ -696,7 +743,7 @@ proc handleCancel(d: var Daemon, c: Conn, id: string, n: JsonNode) =
     d.writeEnvelopeResult(c, id, failureEnvelope("cancel", newContractError(
       ekNotFound, "request", "no request '" & target & "' on this connection")))
 
-proc handleLine(d: var Daemon, c: Conn, line: string) =
+proc handleLine(d: var Daemon, c: Conn, line: string, arrivedNs: int64) =
   var n: JsonNode
   try:
     n = parseJson(line)
@@ -707,7 +754,8 @@ proc handleLine(d: var Daemon, c: Conn, line: string) =
     d.protocolError(c, "a request is a JSON object")
     return
   try:
-    if not n.hasKey("v") or n["v"].kind != JInt or n["v"].getInt != serveProtocolVersion:
+    if not n.hasKey("v") or n["v"].kind != JInt or
+        n["v"].getBiggestInt != serveProtocolVersion:
       d.protocolError(c, "\"v\" must be " & $serveProtocolVersion, "contract-unsupported")
       return
     if not n.hasKey("id") or n["id"].kind != JString or not validId(n["id"].getStr):
@@ -723,7 +771,7 @@ proc handleLine(d: var Daemon, c: Conn, line: string) =
       d.protocolError(c, "\"op\" is missing", "missing-argument", %*{"id": id})
       return
     case n["op"].getStr
-    of "run": d.handleRun(c, id, n)
+    of "run": d.handleRun(c, id, n, arrivedNs)
     of "hello": d.handleHello(c, id, n)
     of "cancel": d.handleCancel(c, id, n)
     of "shutdown":
@@ -831,7 +879,7 @@ proc handle(d: var Daemon, m: Msg) =
     let c = d.conns[m.conn]
     if c.closing: return
     if m.text.strip.len == 0: return
-    d.handleLine(c, m.text)
+    d.handleLine(c, m.text, m.arrivedNs)
   of mkTooLong:
     if m.conn in d.conns:
       d.protocolError(d.conns[m.conn], "request line longer than 1 MiB discarded")
@@ -1023,6 +1071,8 @@ proc serveMain*(argv: seq[string], ctx: RunContext, processToken: CancelToken): 
     let (got, w) = dequeue(d.chan)
     if got:
       d.handle(fromWire(w))
+      if not d.shuttingDown or d.drain:
+        d.expireQueuedIfDue()
       continue
     d.finishClosedConns()
     if not d.shuttingDown:
