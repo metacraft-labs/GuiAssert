@@ -212,7 +212,7 @@ proc preprocessToPng(imagePath: string, opts: OcrOptions,
       "-i", ffmpegInputUrl(imagePath),
       "-vf", filter,
       "-frames:v", "1",
-      tmpPath
+      ffmpegOutputUrl(tmpPath)
     ],
     env = env,
     options = {poStdErrToStdOut}

@@ -74,12 +74,13 @@ const
     ## light. Both choices make "1x is unreadable, 3x reads it" a property of
     ## the fixture rather than of the host that renders it:
     ##
-    ## * The font is named. ffmpeg's default (`Sans`) is resolved through
-    ##   fontconfig aliases that the dev shell's fonts.conf takes from the
-    ##   host's `/etc/fonts/conf.d`. Where the host has them `Sans` is DejaVu
-    ##   Sans; where it has none, fontconfig picks "DejaVu Math TeX Gyre", in
-    ##   which tesseract reads "vvseaLE 7731" at 1x and 8 px (what CI's Linux
-    ##   runner read). A named family resolves to the same file either way.
+    ## * The font is named. ffmpeg's default (`Sans`) is a generic family.
+    ##   The dev shell binds that alias to DejaVu Sans, but the fixture names
+    ##   the family so its pixels do not depend on the alias. An unnamed
+    ##   `Sans` used to follow the host's `/etc/fonts/conf.d`: DejaVu Sans
+    ##   where that conf said so, and "DejaVu Math TeX Gyre" where it did not,
+    ##   which tesseract read as "vvseaLE 7731" at 1x and 8 px (what CI's
+    ##   Linux runner read). A named family resolves to the same file either way.
     ## * The size sits inside the window between the two claims, not at an
     ##   edge of it. At 8 px tesseract already reads part of DejaVu Sans at
     ##   1x, and how much depends on how FreeType hints the glyphs:

@@ -9,7 +9,7 @@
 #   nix develop --command nimble test      # the `nimble test` unit population
 #   nix develop --command just test-core   # core unit + purity checks
 #
-# and, on the two Linux legs (the `linux-live` job), the live and parity
+# and, on the two Linux legs (the `linux-live` jobs), the live and parity
 # suites, each against display servers it starts for itself (a private Xvfb,
 # headless sway, headless GNOME Shell), never a host display:
 #
@@ -28,10 +28,12 @@
 # guiassert and guiassert-fixture and runs the contract suite against both),
 # so the Test step covers the contract suite; it is not run a second time.
 #
-# Runner legs. The Nix job runs on the three Nix-capable legs. The Windows
-# job builds and runs the core and contract suites with a non-Nix toolchain
-# (ci/windows/provision-toolchain.ps1); it is `continue-on-error` and not a
-# required check, because Windows capacity is scarce and the job may queue.
+# Runner legs. The Nix jobs run on the three Nix-capable legs: Linux x64 and
+# macOS arm64 on our own runners, Linux arm64 on the runner that the
+# `choose-linux-arm64` job picks. The Windows job builds and runs the core and
+# contract suites with a non-Nix toolchain (ci/windows/provision-toolchain.ps1);
+# it is `continue-on-error` and not a required check, because Windows capacity
+# is scarce and the job may queue.
 #
 # Documented exception (ci-workflow-standards.md, "Required self-hosted
 # coverage matrix"): the `[self-hosted, windows, arm64]` leg is omitted.
@@ -46,7 +48,8 @@
 # reason CI cannot run it. `just test` checks this (tests/test_ci_coverage.sh),
 # so a new recipe or suite file fails it until CI runs it or it is listed.
 # Recipes whose files CI already runs inside another step (`test-contract`,
-# `test-pacing`, `test-dev-shell-ffmpeg` within `just test`) need no step.
+# `test-pacing`, `test-dev-shell-ffmpeg`, `test-dev-shell-fontconfig` within
+# `just test`) need no step.
 #
 #   manual-only: test-live-macos: the TCC-gated macOS live suites (-d:tccLive) need the Screen Recording grant on the signed helper bundle, which CI runners are never given (Planned-Work/Desktop-Substrate.md §9.4); live macOS evidence is recorded from a host with the grants.
 #   manual-only: test-capture-reports-macos: macOS only; it launches the signed helper app through LaunchServices and queries a live window server, so it needs a logged-in GUI (Aqua) session, which the self-hosted macOS runner, a background service, is not known to have. Move it into the macOS leg once that runner is shown to run a GUI session.
@@ -66,22 +69,28 @@ concurrency:
 jobs:
   nix:
     name: Nix (${{ join(matrix.runner, '-') }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
         runner:
-          - [self-hosted, linux, x64]
-          - [self-hosted, linux, arm64]
+          # The S3 mirror step's environment holds the artifact-store keys
+          # only for a push to dev or stable, never for a pull request. On a
+          # push the Linux leg holds them on an ephemeral runner and the macOS
+          # leg on a persistent one.
+          - [self-hosted, linux, x64, ephemeral]
           - [self-hosted, macos, arm64]
     runs-on: ${{ matrix.runner }}
     # The suite takes a few minutes on a warm store; the margin covers a cold
     # `nix develop` (ffmpeg, tesseract, the Linux compositors).
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Workflow triggers name the mainline
-        uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@dev
+      - &mainline
+        name: Workflow triggers name the mainline
+        uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@24155c68b2084a6fc60767c203e3d1d8505198ca
         with:
           mainline: dev
 
@@ -90,15 +99,18 @@ jobs:
       # runner classes; see ci-workflow-standards.md, "Nix-Based Projects").
       # setup-nix already configures the metacraft-labs cache as a substituter
       # (its `substituters` default), so no separate cachix step is needed.
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+      - &setup-nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b
 
-      - name: Lint
+      - &lint
+        name: Lint
         shell: bash
         run: |
           mkdir -p test-logs
           nix develop --command just lint 2>&1 | tee test-logs/lint.log
 
-      - name: Test
+      - &test
+        name: Test
         shell: bash
         run: |
           mkdir -p test-logs
@@ -107,14 +119,16 @@ jobs:
       # The package task's population (tests/nimble_suite.txt): nine of its
       # files (the vision, OCR and layout suites) are in no other suite. Runs
       # even when `just test` failed, so one red step does not hide the other.
-      - name: Test (nimble)
+      - &test-nimble
+        name: Test (nimble)
         if: success() || failure()
         shell: bash
         run: |
           mkdir -p test-logs
           nix develop --command nimble test 2>&1 | tee test-logs/test-nimble.log
 
-      - name: Test core
+      - &test-core
+        name: Test core
         shell: bash
         run: |
           mkdir -p test-logs
@@ -122,7 +136,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-logs-${{ join(matrix.runner, '-') }}
           path: test-logs/
@@ -137,14 +151,15 @@ jobs:
           MCL_S3_ARTIFACTS_ENDPOINT: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           MCL_S3_ARTIFACTS_BUCKET: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           MCL_S3_ARTIFACTS_REGION: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          # Empty for a pull request: only a push puts the keys in this step.
+          AWS_ACCESS_KEY_ID: ${{ github.event_name != 'pull_request' && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ github.event_name != 'pull_request' && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
           AWS_EC2_METADATA_DISABLED: "true"
           S3_OBJECT_PREFIX: test-logs/${{ github.run_id }}/${{ join(matrix.runner, '-') }}
         run: |
           set -u
           if [[ -z "${AWS_ACCESS_KEY_ID:-}" || -z "${MCL_S3_ARTIFACTS_ENDPOINT:-}" ]]; then
-            echo "S3 artifact store not configured for this repo; skipping mirror."
+            echo "No S3 artifact-store keys for this run (a pull request, or none configured); skipping mirror."
             exit 0
           fi
           nix shell nixpkgs#awscli2 -c \
@@ -153,6 +168,39 @@ jobs:
                 s3 cp --recursive test-logs/ \
                 "s3://${MCL_S3_ARTIFACTS_BUCKET:-ci-artifacts}/$S3_OBJECT_PREFIX/" \
             || echo "::warning title=S3 artifact mirror::upload failed (non-blocking)"
+
+  # Linux arm64 runs on a GitHub-hosted runner while the repository is public,
+  # else on our own. Its jobs name no secret, so they do not mirror their logs.
+  choose-linux-arm64:
+    name: Choose Linux arm64 runner
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
+  nix-linux-arm64:
+    name: Nix (linux-arm64)
+    needs: choose-linux-arm64
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    timeout-minutes: 90
+    steps:
+      - *checkout
+      - *mainline
+      - *setup-nix
+      - *lint
+      - *test
+      - *test-nimble
+      - *test-core
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-logs-linux-arm64
+          path: test-logs/
+          if-no-files-found: ignore
+          retention-days: 1
 
   # The Linux live suites (Planned-Work/Desktop-Substrate.md §9.1, "backend
   # live"). Each starts its own display servers (a private Xvfb, a headless
@@ -167,29 +215,26 @@ jobs:
   # own because the suites take minutes each; every step runs even when an
   # earlier one failed, so one red suite does not hide the others.
   linux-live:
-    name: Linux live (${{ join(matrix.runner, '-') }})
-    strategy:
-      fail-fast: false
-      matrix:
-        runner:
-          - [self-hosted, linux, x64]
-          - [self-hosted, linux, arm64]
-    runs-on: ${{ matrix.runner }}
+    name: Linux live (linux-x64)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - *checkout
 
-      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+      - *setup-nix
 
       # tesseract over invented images through the real `guiassert`; no display.
-      - name: Test live tesseract
+      - &live-tesseract
+        name: Test live tesseract
         shell: bash
         run: |
           mkdir -p test-logs
           nix develop --command just test-live-tesseract 2>&1 | tee test-logs/test-live-tesseract.log
 
       # The desktop-environment targets against a private headless sway.
-      - name: Test desktop env
+      - &live-desktop-env
+        name: Test desktop env
         if: success() || failure()
         shell: bash
         run: |
@@ -197,7 +242,8 @@ jobs:
           nix develop --command just test-desktop-env 2>&1 | tee test-logs/test-desktop-env.log
 
       # Capture, OCR, accessibility tree, input and sessions (GS5-GS10).
-      - name: Test live Linux
+      - &live-linux
+        name: Test live Linux
         if: success() || failure()
         shell: bash
         run: |
@@ -206,7 +252,8 @@ jobs:
 
       # The parity evidence (GS13): the consumer's Linux scenarios through the
       # real `guiassert` in private linux-sway and linux-xvfb sessions.
-      - name: Test parity Linux
+      - &live-parity
+        name: Test parity Linux
         if: success() || failure()
         shell: bash
         run: |
@@ -215,15 +262,38 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: test-logs-live-${{ join(matrix.runner, '-') }}
+          name: test-logs-live-linux-x64
+          path: test-logs/
+          if-no-files-found: ignore
+          retention-days: 1
+
+  linux-live-arm64:
+    name: Linux live (linux-arm64)
+    needs: choose-linux-arm64
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    timeout-minutes: 120
+    steps:
+      - *checkout
+      - *setup-nix
+      - *live-tesseract
+      - *live-desktop-env
+      - *live-linux
+      - *live-parity
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-logs-live-linux-arm64
           path: test-logs/
           if-no-files-found: ignore
           retention-days: 1
 
   windows:
     name: Windows core and contract (${{ join(matrix.runner, '-') }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Not a required check: Windows runner capacity is scarce, and this job
     # may queue or be cancelled by a newer push before it starts.
     continue-on-error: true
@@ -231,13 +301,12 @@ jobs:
       fail-fast: false
       matrix:
         runner:
-          # `dev-env-ready`: selects the persistent Windows runners that carry the shared DIY dev env.
-          - [self-hosted, windows, x64, dev-env-ready]
+          - [self-hosted, windows, x64, ephemeral]
     runs-on: ${{ matrix.runner }}
     # A cold run downloads the pinned toolchain (about 400 MB) first.
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Provision toolchain (pinned, SHA-256 verified)
         shell: pwsh
@@ -262,7 +331,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-logs-${{ join(matrix.runner, '-') }}
           path: test-logs/

@@ -40,7 +40,7 @@
 ## with one motion when it is created.
 
 import std/[json, os, osproc, sequtils, strtabs, strutils, tables, tempfiles, times]
-import ../desktop_env, ./runtime_dir, ./session_bus, ./wayland_probe
+import ../desktop_env, ../ffmpeg_tools, ./runtime_dir, ./session_bus, ./wayland_probe
 
 type
   GnomeTarget* = ref object of TargetEnvironment
@@ -431,8 +431,9 @@ proc captureOnScreen(t: GnomeTarget; region: Rect): RgbImage =
   # Decoded to a FILE: neither ffmpeg's diagnostics nor a pipe's handling
   # can then corrupt the image.
   let ppmPath = png.changeFileExt("ppm")
-  let (log, rc) = execCmdEx(quoteShellCommand([ffmpeg, "-v", "error", "-y", "-i", png,
-    "-frames:v", "1", "-pix_fmt", "rgb24", ppmPath]))
+  let (log, rc) = execCmdEx(quoteShellCommand([ffmpeg, "-v", "error", "-y",
+    "-i", ffmpegInputUrl(png),
+    "-frames:v", "1", "-pix_fmt", "rgb24", ffmpegOutputUrl(ppmPath)]))
   removeFile(png)
   if rc != 0 or not fileExists(ppmPath):
     raise t.envError("capture", "cannot decode the screenshot: " & log)

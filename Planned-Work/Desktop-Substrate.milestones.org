@@ -1447,11 +1447,14 @@
       further mutations (an off-by-one in =fitsPixelCap=, the CLI not mapping
       =FrameTooLargeError=, a 5 s read slice) each turned red. The review
       also put the OCR preprocessing input behind =ffmpegInputUrl=.
-    - [ ] Output paths given to ffmpeg are still raw: an output named
-      =-out.png= (=extract-frame=, =contact-sheet=, composition) would be
-      read as an option. Inputs were in scope; outputs are a separate small
-      change (=file:= works for ffmpeg's muxers too, but each output path
-      needs its own test).
+    - [X] Output paths given to ffmpeg were still raw: an output named
+      =-out.png= (=extract-frame=, =contact-sheet=, composition) was read
+      as an option. Done 2026-12-18: every file output GuiAssert hands to
+      ffmpeg goes through =ffmpeg_tools.ffmpegOutputUrl= (=file:= & the path,
+      as for inputs), and each changed builder has a test with a =-=-prefixed
+      output name; =tvideo_analysis= and =tlinux_capture= also run real
+      ffmpeg on one. The composition builders left GuiAssert with =media.nim=
+      and are not covered here.
 
 ** GS5: Capture backends
     :PROPERTIES:

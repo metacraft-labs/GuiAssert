@@ -25,7 +25,7 @@ import std/[json, options, os, osproc, streams, strutils, math]
 
 import ../../core/[geometry, image, png, mp4, contract, desktop_types, interfaces,
                    sha256]
-import ../../[cancel, state_store]
+import ../../[cancel, ffmpeg_tools, state_store]
 import ../fixture_desktop
 
 const recordingSchema = "guiassert/recording/1"
@@ -137,7 +137,8 @@ proc writeOutputs(cfg: FixtureConfig, pngBytes: string, frames: int, fps: float,
     let args = @["-hide_banner", "-loglevel", "error", "-y", "-framerate", $fps,
                  "-i", tmp / "%06d.png", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                  "-c:v", "mpeg4", "-q:v", "5", "-pix_fmt", "yuv420p",
-                 "-fflags", "+bitexact", "-flags", "+bitexact", tmpMp4]
+                 "-fflags", "+bitexact", "-flags", "+bitexact",
+                 ffmpegOutputUrl(tmpMp4)]
     let p = startProcess(cfg.ffmpegExe, args = args, options = {poStdErrToStdOut})
     let output = p.outputStream.readAll()
     let code = p.waitForExit()

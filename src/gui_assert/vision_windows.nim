@@ -57,8 +57,9 @@ proc buildCropArgv*(framePath: string, x, y, w, h: int,
                     outPng: string): seq[string] =
   ## Pure builder for the ffmpeg argv (no leading binary token) that crops the
   ## rectangle `(x, y, w, h)` out of `framePath` to a single PNG at `outPng`.
-  ## The input is `ffmpeg_tools.ffmpegInputUrl(framePath)`, so a name starting with
-  ## `-` or naming a protocol is read as a file.
+  ## The input is `ffmpegInputUrl(framePath)` and `outPng` is
+  ## `ffmpegOutputUrl`, so a name starting with `-` or naming a protocol is
+  ## the file it spells on both sides.
   @[
     "-hide_banner",
     "-loglevel", "error",
@@ -66,7 +67,7 @@ proc buildCropArgv*(framePath: string, x, y, w, h: int,
     "-i", ffmpegInputUrl(framePath),
     "-vf", "crop=" & $w & ":" & $h & ":" & $x & ":" & $y,
     "-frames:v", "1",
-    outPng
+    ffmpegOutputUrl(outPng)
   ]
 
 proc sanitizedEnv(binPath: string): StringTableRef =

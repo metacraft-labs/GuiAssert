@@ -377,7 +377,14 @@ the host session, and says so.
 - **`linux-gnome`**: a private `gnome-shell --headless` (the existing
   `desktop_env/gnome` target).
 - **`linux-xvfb`**: Xvfb with a minimal window manager, for X11-only
-  applications; optional `x11vnc` (`--vnc` or `--vnc-socket`, §6.5).
+  applications; optional `x11vnc` (`--vnc` or `--vnc-socket`, §6.5). The
+  display is 96 DPI, device scale 1: the screen reports 96x96 dots per inch
+  and the X resource `Xft.dpi` is `96`, set before any client connects.
+  Toolkits that take their scale from either value (GTK, and a
+  GTK-integrated Chromium) otherwise run slightly above scale 1 at Xvfb's
+  default of 100 DPI, and report accessibility extents that cannot be
+  placed on their window (`Node.bounds` `null`, §7.5). A session whose
+  `Xft.dpi` cannot be set does not start.
 - **`linux-host`**: attach to the caller's sway or GNOME session
   (`attach…Target`), never modifying settings unless asked.
 
@@ -1269,11 +1276,12 @@ path>` and the grant click-path, so a missing grant cannot pass as green.
 
 ## 10. CI
 
-GuiAssert's workflows run on the organization's self-hosted runner classes:
-the three Nix-capable legs `[self-hosted, linux, x64]`,
-`[self-hosted, linux, arm64]` and `[self-hosted, macos, arm64]` inside
-`nix develop`, and a Windows job on
-`[self-hosted, windows, x64, dev-env-ready]` with the non-Nix toolchain that is
+GuiAssert's workflows run three Nix-capable legs inside `nix develop`: Linux x64
+on `[self-hosted, linux, x64]` (with `ephemeral` for the job that reads the
+artifact-store secrets), macOS on `[self-hosted, macos, arm64]`, and Linux arm64
+on the GitHub-hosted `ubuntu-24.04-arm` while the repository is public, in jobs
+of their own that name no secret. A Windows job runs on
+`[self-hosted, windows, x64, ephemeral]` with the non-Nix toolchain that is
 defined but not a required check (Windows capacity is scarce; the job may
 queue). Windows arm64 is a documented omission until the Windows backends are
 measured on it (GS11); the workflow says so in a comment. No workflow runs on the

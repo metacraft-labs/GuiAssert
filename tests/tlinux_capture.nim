@@ -175,8 +175,16 @@ suite "linux-wlr: reading sway's answers":
     # The encoder every recorder helper feeds reads all it is given (stdin)
     # and takes the frame size the helper substitutes.
     let enc = rawRgbEncoder("ffmpeg", "%W%", "%H%", 10, "/o/x.mp4")
-    check enc[0] == "ffmpeg" and enc[^1] == "/o/x.mp4"
+    check enc[0] == "ffmpeg" and enc[^1] == "file:/o/x.mp4"
     check "%W%x%H%" in enc and "-" in enc and "libx264rgb" in enc
+
+  test "rawRgbEncoder writes a dash-prefixed output as a file":
+    # The output is ffmpeg's last positional argument. Raw, `-out.mp4` is an
+    # option and `pipe:1` selects that protocol.
+    let dashed = rawRgbEncoder("ffmpeg", "7", "5", 10, "-out.mp4")
+    check dashed[^1] == "file:-out.mp4"
+    check "-out.mp4" notin dashed
+    check rawRgbEncoder("ffmpeg", "7", "5", 10, "pipe:1")[^1] == "file:pipe:1"
 
 suite "linux-x11: reading x11_probe":
 
@@ -428,6 +436,19 @@ suite "linux_common: finalizing a recording (C12)":
     if dcode != 0: echo dout
     check readFile(backPath) == frame & frame & frame
     check counted(outp) == 3
+
+  test "rawRgbEncoder writes a dash-prefixed mp4 as that file":
+    var frame = newString(8 * 8 * 3)
+    for i in 0 ..< frame.len: frame[i] = char(i mod 256)
+    let raw = work / "dash.rgb"
+    writeFile(raw, frame)
+    let argv = rawRgbEncoder(ffmpeg, "8", "8", 1, "-out.mp4")
+    let (o, code) = execCmdEx("cd " & quoteShell(work) & " && " &
+      quoteShellCommand(argv) & " < " & quoteShell(raw))
+    check code == 0
+    if code != 0: echo o
+    let written = work / "-out.mp4"
+    check fileExists(written) and getFileSize(written) > 0
 
   test "a finalized MP4 is measured from its container and renamed into place":
     let tmp = work / ".out.mp4.partial-wlr-1.mp4"

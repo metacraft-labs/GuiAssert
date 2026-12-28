@@ -111,6 +111,17 @@ proc generateTwoWindowFrame(ffmpeg, outPng: string) =
 # ---------------------------------------------------------------------------
 
 suite "vision_windows pure":
+  test "buildCropArgv writes a dash-prefixed output as a file":
+    # The output is ffmpeg's last positional argument. Raw, `-crop.png` is
+    # an option and `pipe:1.png` selects a protocol.
+    let argv = buildCropArgv("-frame.png", 1, 2, 30, 40, "-crop.png")
+    check "file:-frame.png" in argv
+    check argv[^1] == "file:-crop.png"
+    check "-crop.png" notin argv
+    let protocol = buildCropArgv("frame.png", 0, 0, 8, 8, "pipe:1.png")
+    check protocol[^1] == "file:pipe:1.png"
+    check "pipe:1.png" notin protocol
+
   test "test_detect_window_rects_synthetic":
     # Dark background with two well-separated bright filled rectangles.
     var img = mkImage(1000, 700, 20)
