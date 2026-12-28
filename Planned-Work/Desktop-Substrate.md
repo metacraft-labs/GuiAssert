@@ -1232,9 +1232,11 @@ screen-recording|accessibility` makes the matching verbs return exit 6;
   environment the process would receive relative to the session in
   `<state-dir>/fixture/launches/<pid>.json` (`{"schema":
 "guiassert/fixture-launch/1", "session", "pid", "env": {…}, "envUnset":
-[…]}`: `Session.env` merged with `--env`, and the `envUnset` names that
-  `--env` does not set), so a consumer's launch policy is observable without a
-  real process.
+[…], "argv": […]}`: `Session.env` merged with `--env`, the `envUnset`
+  names that `--env` does not set, and the argv the program would have
+  received: the `-- <argv>` of a passthrough launch, `[<path>]` for
+  `--app`, or `[]` for `--bundle-id`), so a consumer's launch policy is
+  observable without a real process.
 - The fixture is shipped as a flake package output (`guiassert-fixture`)
   alongside `guiassert`, so consumers pin both by revision.
 

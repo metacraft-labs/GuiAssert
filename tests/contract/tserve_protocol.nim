@@ -32,6 +32,44 @@ proc resultFor(d: var Daemon, id: string, timeoutMs = 30_000): tuple[msg: JsonNo
   var ev: seq[JsonNode]
   result = d.resultFor(id, ev, timeoutMs)
 
+proc resultsFor(d: var Daemon, ids: openArray[string],
+                timeoutMs = 30_000): Table[string, JsonNode] =
+  ## Read until every id in `ids` has a result. Events and results of other
+  ## ids are kept out of the table; a wait longer than `timeoutMs` fails.
+  let start = getMonoTime()
+  while result.len < ids.len:
+    let left = timeoutMs - int(msUntil(start))
+    doAssert left > 0, "no result for " & ids.join(",") & " within " & $timeoutMs & " ms"
+    let m = d.recv(left)
+    if m["type"].getStr == "result" and m["id"].getStr in ids:
+      result[m["id"].getStr] = m
+
+proc resultsForTimed(d: var Daemon, ids: openArray[string], start: MonoTime,
+                     timeoutMs = 30_000): tuple[msgs: Table[string, JsonNode],
+                                                atMs: Table[string, int64]] =
+  ## Like `resultsFor`, and the milliseconds from `start` at which each
+  ## result arrived.
+  while result.msgs.len < ids.len:
+    let left = timeoutMs - int(msUntil(start))
+    doAssert left > 0, "no result for " & ids.join(",") & " within " & $timeoutMs & " ms"
+    let m = d.recv(left)
+    if m["type"].getStr == "result" and m["id"].getStr in ids:
+      result.msgs[m["id"].getStr] = m
+      result.atMs[m["id"].getStr] = msUntil(start)
+
+proc writeArgPrinter(dir: string): string =
+  ## A program that writes its arguments, one per line, to `dir/args.txt`.
+  ## The fixture backend records the argv a launch would receive; this
+  ## program is the passthrough target the request names.
+  result = dir / "print-args"
+  writeFile(result, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" & dir / "args.txt" & "\"\n")
+  setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec, fpGroupRead,
+                              fpGroupExec, fpOthersRead, fpOthersExec})
+
+proc launchArgv(st: string, pid: int): seq[string] =
+  let rec = parseJson(readFile(st / "fixture" / "launches" / ($pid & ".json")))
+  for a in rec["argv"]: result.add a.getStr
+
 proc readUntilShutdown(d: var Daemon): seq[JsonNode] =
   while true:
     let m = d.recv(30_000)
@@ -285,6 +323,168 @@ suite "serve protocol":
     # The same deadline on the one-shot CLI.
     let (cx, ce, _) = cli(@["--timeout-ms", "300", "displays"], env)
     check cx == 7 and ce.errorReason == "deadline"
+
+  test "test_serve_passthrough_timeout_ms_leaves_program_argv":
+    # timeoutMs is the request's limit, carried beside argv. A passthrough
+    # program receives exactly the arguments the client sent, including a
+    # `--timeout-ms` that belongs to the program.
+    let st = freshDir("pass-argv")
+    let work = freshDir("pass-argv-work")
+    let env = fixtureEnv(st)
+    let printer = writeArgPrinter(work)
+    var d = startServe(@["serve"], env)
+    let start = getMonoTime()
+    d.send(%*{"v": 1, "id": "p1", "op": "run",
+              "argv": ["app-launch", "--", printer, "hello", "--timeout-ms", "999"],
+              "timeoutMs": 8000})
+    let (m, line) = d.resultFor("p1", 15_000)
+    check msUntil(start) < 10_000
+    if m["exit"].getInt != 0: checkpoint "passthrough launch answered: " & line
+    check m["exit"].getInt == 0
+    let pid = m["envelope"]["data"]["app"]["pid"].getInt
+    check launchArgv(st, pid) == @[printer, "hello", "--timeout-ms", "999"]
+    d.closeInput()
+    discard d.readUntilShutdown()
+    check d.finish() == 0
+
+  test "test_serve_passthrough_request_times_out":
+    # A passthrough request whose work exceeds timeoutMs answers exit 7 /
+    # deadline. The limit is not handed to the launched program.
+    let st = freshDir("pass-to")
+    let work = freshDir("pass-to-work")
+    let env = fixtureEnv(st, {"GUIASSERT_FIXTURE_DELAY_MS": "app-launch:20000"})
+    let printer = writeArgPrinter(work)
+    var d = startServe(@["serve"], env)
+    let start = getMonoTime()
+    d.send(%*{"v": 1, "id": "p2", "op": "run",
+              "argv": ["app-launch", "--", printer, "slow"],
+              "timeoutMs": 800})
+    let (m, _) = d.resultFor("p2", 15_000)
+    check msUntil(start) < 8000
+    check m["exit"].getInt == 7
+    check m["envelope"]["error"]["reason"].getStr == "deadline"
+    check m["envelope"]["verb"].getStr == "app-launch"
+    d.closeInput()
+    discard d.readUntilShutdown()
+    check d.finish() == 0
+
+  test "test_serve_queued_timeout_ms_expires_without_starting":
+    # A queued request whose timeoutMs runs out is answered then, with the
+    # same timeout as a running one, exactly once, and never starts.
+    # Requests behind it in its session go on.
+    let st = freshDir("q-to")
+    let env = fixtureEnv(st, {"GUIASSERT_FIXTURE_DELAY_MS": "displays:6000"})
+    var d = startServe(@["serve"], env)
+    let start = getMonoTime()
+    d.send(runReq("slow", @["displays"]))
+    d.send(%*{"v": 1, "id": "queued", "op": "run", "argv": ["windows"],
+              "timeoutMs": 1200})
+    d.send(runReq("after", @["windows"]))
+    let got = d.resultsForTimed(["slow", "queued", "after"], start, 20_000)
+    check got.msgs["queued"]["exit"].getInt == 7
+    check got.msgs["queued"]["envelope"]["ok"].getBool == false
+    if not got.msgs["queued"]["envelope"]["ok"].getBool:
+      check got.msgs["queued"]["envelope"]["error"]["reason"].getStr == "deadline"
+    check got.msgs["queued"]["envelope"]["verb"].getStr == "windows"
+    check got.atMs["queued"] < 5000
+    check got.atMs["queued"] < got.atMs["slow"]
+    check got.msgs["slow"]["exit"].getInt == 0
+    check got.msgs["after"]["exit"].getInt == 0
+    check msUntil(start) < 18_000
+    # The queued request answered once: a later cancel names it finished.
+    d.send(%*{"v": 1, "id": "cq", "op": "cancel", "target": "queued"})
+    check d.resultFor("cq", 5000).msg["envelope"]["data"]["state"].getStr ==
+      "already-finished"
+    d.closeInput()
+    discard d.readUntilShutdown()
+    check d.finish() == 0
+
+  test "test_serve_timeout_ms_remainder_after_queue_wait":
+    # A request that starts after waiting has only the rest of its time.
+    let st = freshDir("remain")
+    let env = fixtureEnv(st, {"GUIASSERT_FIXTURE_DELAY_MS": "displays:2500,windows:2500"})
+    var d = startServe(@["serve"], env)
+    let start = getMonoTime()
+    d.send(runReq("first", @["displays"]))
+    d.send(%*{"v": 1, "id": "second", "op": "run", "argv": ["windows"],
+              "timeoutMs": 3500})
+    let got = d.resultsFor(["first", "second"], 20_000)
+    check got["first"]["exit"].getInt == 0
+    check got["second"]["exit"].getInt == 7
+    check got["second"]["envelope"]["ok"].getBool == false
+    if not got["second"]["envelope"]["ok"].getBool:
+      check got["second"]["envelope"]["error"]["reason"].getStr == "deadline"
+    check msUntil(start) < 12_000
+    d.closeInput()
+    discard d.readUntilShutdown()
+    check d.finish() == 0
+
+  test "test_serve_cancel_queued_request_with_timeout_ms":
+    let st = freshDir("q-cancel")
+    let env = fixtureEnv(st, {"GUIASSERT_FIXTURE_DELAY_MS": "displays:8000"})
+    var d = startServe(@["serve"], env)
+    let start = getMonoTime()
+    d.send(runReq("slow", @["displays"]))
+    d.send(%*{"v": 1, "id": "queued", "op": "run", "argv": ["windows"],
+              "timeoutMs": 20_000})
+    sleep(300)
+    d.send(%*{"v": 1, "id": "c1", "op": "cancel", "target": "queued"})
+    let got = d.resultsFor(["queued", "c1"], 10_000)
+    check msUntil(start) < 5000
+    check got["c1"]["exit"].getInt == 0
+    check got["c1"]["envelope"]["data"]["state"].getStr == "cancelled"
+    check got["queued"]["exit"].getInt == 8
+    check got["queued"]["envelope"]["error"]["reason"].getStr == "request"
+    d.send(%*{"v": 1, "id": "c2", "op": "cancel", "target": "slow"})
+    discard d.resultsFor(["slow", "c2"], 10_000)
+    d.closeInput()
+    discard d.readUntilShutdown()
+    check d.finish() == 0
+
+  test "test_serve_request_without_timeout_ms":
+    let st = freshDir("no-to")
+    let env = fixtureEnv(st)
+    var d = startServe(@["serve"], env)
+    let start = getMonoTime()
+    d.send(runReq("n1", @["displays"]))
+    let (m, _) = d.resultFor("n1", 10_000)
+    check msUntil(start) < 8000
+    check m["exit"].getInt == 0
+    d.closeInput()
+    discard d.readUntilShutdown()
+    check d.finish() == 0
+    # The daemon's own --timeout-ms still applies when the request has none.
+    var d2 = startServe(@["serve", "--timeout-ms", "15000"], env)
+    d2.send(runReq("n2", @["version"]))
+    check d2.resultFor("n2", 10_000).msg["exit"].getInt == 0
+    d2.closeInput()
+    discard d2.readUntilShutdown()
+    check d2.finish() == 0
+
+  test "test_serve_timeout_ms_and_argv_timeout_ms_conflict":
+    # timeoutMs and --timeout-ms in the argv are the same limit given twice.
+    # A --timeout-ms after `--` belongs to the program and is not that flag.
+    let st = freshDir("to-dup")
+    let work = freshDir("to-dup-work")
+    let env = fixtureEnv(st)
+    let printer = writeArgPrinter(work)
+    var d = startServe(@["serve"], env)
+    d.send(%*{"v": 1, "id": "t2", "op": "run",
+              "argv": ["--timeout-ms", "100", "displays"], "timeoutMs": 300})
+    let (dup, _) = d.resultFor("t2", 10_000)
+    check dup["exit"].getInt == 2
+    check dup["envelope"]["error"]["reason"].getStr == "conflicting-arguments"
+    d.send(%*{"v": 1, "id": "t3", "op": "run",
+              "argv": ["app-launch", "--", printer, "--timeout-ms", "100"],
+              "timeoutMs": 8000})
+    let (okLaunch, line) = d.resultFor("t3", 15_000)
+    if okLaunch["exit"].getInt != 0: checkpoint "passthrough with program --timeout-ms: " & line
+    check okLaunch["exit"].getInt == 0
+    let pid = okLaunch["envelope"]["data"]["app"]["pid"].getInt
+    check launchArgv(st, pid) == @[printer, "--timeout-ms", "100"]
+    d.closeInput()
+    discard d.readUntilShutdown()
+    check d.finish() == 0
 
   test "test_serve_duplicate_inflight_id_is_protocol_error":
     let st = freshDir("dup")
