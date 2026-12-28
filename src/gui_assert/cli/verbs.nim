@@ -187,7 +187,10 @@ proc prepare*(inv: Invocation, ctx: RunContext): VerbEnv =
       "this guiassert implements contract " & contractName & "/" & $contractMajor &
       ", not major '" & contractFlag.get & "'",
       details = %*{"implemented": [contractMajor]})
-  let t = global(inv, ctx, "timeout-ms")
+  if ctx.requestTimeoutMs.isSome and "timeout-ms" in inv.globals:
+    raise badArgs("conflicting-arguments", "--timeout-ms is given more than once")
+  let t = if ctx.requestTimeoutMs.isSome: some($ctx.requestTimeoutMs.get)
+          else: global(inv, ctx, "timeout-ms")
   if t.isSome:
     result.timeoutMs = some(parseIntValue("--timeout-ms", t.get, 1, 86_400_000))
   if inv.verb != "version":

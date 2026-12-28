@@ -1090,7 +1090,15 @@ On start the daemon writes one line before reading anything:
 - `op: "run"`: `argv` is exactly a CLI invocation without the program name. It
   is parsed by the same parser and executed by the same code as the CLI, so the
   envelope is **byte-identical** to the CLI's stdout line for the same argv and
-  state. `timeoutMs` is equivalent to `--timeout-ms`. `stdin` (optional, a
+  state. `timeoutMs` is the request's time limit, counted from its arrival at
+  the daemon (including time spent queued). It is carried beside `argv` and is
+  never appended to it, so a pass-through program receives exactly the
+  arguments the client sent. Giving both `timeoutMs` and `--timeout-ms` in
+  `argv` (as a global flag, not after `--`) is exit 2 /
+  `conflicting-arguments` (`--timeout-ms is given more than once`). A daemon
+  `--timeout-ms` default still applies when the request has no `timeoutMs`,
+  counted from when a worker starts the request, as on the one-shot CLI.
+  `stdin` (optional, a
   string) is the request's standard input, what `type --stdin` and
   `element-action … --value-stdin` read (the daemon's own stdin is the
   protocol stream and is never a verb's input); a request with `stdin` whose
@@ -1154,7 +1162,10 @@ point (between input events, between poll attempts, at frame boundaries; a
 recording is finalized so the partial file stays valid) and answers `exit 8`.
 The `cancel` result says `{"target": id, "state": "cancelled"|"already-finished"}`;
 an unknown target is exit 3. A request whose `timeoutMs` expires behaves as
-cancelled but answers `exit 7` / `deadline`.
+cancelled but answers `exit 7` / `deadline`. A queued request whose limit
+runs out is answered then, with that same timeout, exactly once, and never
+starts; later requests of its session go on. A request that starts after
+waiting has only the rest of its time.
 
 ### 8.7 Shutdown
 
@@ -1232,9 +1243,11 @@ screen-recording|accessibility` makes the matching verbs return exit 6;
   environment the process would receive relative to the session in
   `<state-dir>/fixture/launches/<pid>.json` (`{"schema":
 "guiassert/fixture-launch/1", "session", "pid", "env": {…}, "envUnset":
-[…]}`: `Session.env` merged with `--env`, and the `envUnset` names that
-  `--env` does not set), so a consumer's launch policy is observable without a
-  real process.
+[…], "argv": […]}`: `Session.env` merged with `--env`, the `envUnset`
+  names that `--env` does not set, and the argv the program would have
+  received: the `-- <argv>` of a passthrough launch, `[<path>]` for
+  `--app`, or `[]` for `--bundle-id`), so a consumer's launch policy is
+  observable without a real process.
 - The fixture is shipped as a flake package output (`guiassert-fixture`)
   alongside `guiassert`, so consumers pin both by revision.
 
